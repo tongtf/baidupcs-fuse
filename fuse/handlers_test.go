@@ -628,8 +628,8 @@ func TestHandlers_RemoveSemantics(t *testing.T) {
 	if _, ok := cloud.entries["/f"]; ok {
 		t.Fatal("file not removed")
 	}
-	if errno := root.Unlink(ctx, "f"); errno != 0 {
-		t.Fatalf("unlink missing should be idempotent: %v", errno)
+	if errno := root.Unlink(ctx, "f"); errno != syscall.ENOENT {
+		t.Fatalf("unlink missing errno=%v, want ENOENT", errno)
 	}
 	if errno := root.Rmdir(ctx, "full"); errno != syscall.ENOTEMPTY {
 		t.Fatalf("rmdir non-empty errno=%v", errno)
@@ -659,8 +659,8 @@ func TestHandlers_RemoveSemantics(t *testing.T) {
 		t.Fatalf("remove api errno=%v", errno)
 	}
 	cloud.removeErr = os.ErrNotExist
-	if errno := root.Unlink(ctx, "apierr"); errno != 0 {
-		t.Fatalf("remove ENOENT should be idempotent: %v", errno)
+	if errno := root.Unlink(ctx, "apierr"); errno != syscall.ENOENT {
+		t.Fatalf("remove ENOENT errno=%v, want ENOENT", errno)
 	}
 	cloud.removeErr = nil
 	cloud.addDir("/direrr")
@@ -670,8 +670,8 @@ func TestHandlers_RemoveSemantics(t *testing.T) {
 	}
 	cloud.addDir("/dirgone")
 	cloud.dirErrs["/dirgone"] = os.ErrNotExist
-	if errno := root.Rmdir(ctx, "dirgone"); errno != 0 {
-		t.Fatalf("rmdir vanished should be idempotent: %v", errno)
+	if errno := root.Rmdir(ctx, "dirgone"); errno != syscall.ENOENT {
+		t.Fatalf("rmdir vanished errno=%v, want ENOENT", errno)
 	}
 	cloud.addDir("/removedir")
 	cloud.removeErr = os.ErrExist
@@ -937,6 +937,7 @@ func TestReadBlock_BlockEpochGuard(t *testing.T) {
 	fsctx.bfs = newEpochFS()
 	reader := &handlerReader{data: []byte("old!"), fsid: 77, epoch: 0}
 	key := cache.BlockKeyFromPath(fsctx.opts.AccountKey, 77, 4, 0, 0)
+	key.BlockSize = fsctx.opts.ReadBlockSize
 	fsctx.blocks.Put(key, []byte("OLD!"))
 
 	// epoch 仍是 0：允许命中缓存。

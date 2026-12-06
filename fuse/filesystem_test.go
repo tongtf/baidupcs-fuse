@@ -160,6 +160,7 @@ func defaultOpts() config.MountOptions {
 		MaxParallel:     5,
 		PerFileSem:      1,
 		AccountKey:      "test",
+		EnableWrite:     true,
 	}
 }
 
@@ -357,6 +358,7 @@ func TestReadCrossBlock_SecondBlockFromCache(t *testing.T) {
 
 	// 预填充第二块到 BlockCache
 	secondBlockKey := cache.BlockKeyFromPath(opts.AccountKey, 1, 24, 100, 16)
+	secondBlockKey.BlockSize = opts.ReadBlockSize
 	ctx.blocks.Put(secondBlockKey, fileData[16:24])
 
 	firstBlockData := fileData[0:16]
@@ -457,6 +459,7 @@ func TestReadCrossBlock_DiskCacheHit(t *testing.T) {
 
 	// 只 Put 到 DiskCache，不 Put 到 BlockCache
 	secondBlockKey := cache.BlockKeyFromPath(opts.AccountKey, 1, 24, 100, 16)
+	secondBlockKey.BlockSize = opts.ReadBlockSize
 	ctx.disk.Put(secondBlockKey, fileData[16:24])
 
 	firstBlockData := fileData[0:16]

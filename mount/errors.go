@@ -87,6 +87,13 @@ func BaiduErrorToErrno(err error) syscall.Errno {
 	if errors.Is(err, ErrShortRead) {
 		return syscall.EIO
 	}
+
+	// syscall 错误优先透传：Go 的 Errno.Is 会把 ENOTEMPTY 归为 os.ErrExist、
+	// EPERM 归为 os.ErrPermission；先匹配 os.Err* 会丢失精确 errno。
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return syscall.ENOENT
 	}
@@ -95,12 +102,6 @@ func BaiduErrorToErrno(err error) syscall.Errno {
 	}
 	if errors.Is(err, os.ErrPermission) {
 		return syscall.EACCES
-	}
-
-	// syscall 错误透传
-	var errno syscall.Errno
-	if errors.As(err, &errno) {
-		return errno
 	}
 
 	// 百度 API 错误码精确映射

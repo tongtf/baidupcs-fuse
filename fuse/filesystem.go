@@ -86,10 +86,12 @@ type baiduFSContext struct {
 	sched      *download.Scheduler
 	bfs        *adapter.BaiduCloudFS // 依赖注入入口（仅 Mount 时 type-assert）
 	blockGroup singleflight.Group
-	quota      *quotaCache   // 配额缓存（Statfs 用）
-	refreshMu  sync.Mutex    // 保护后台目录刷新不并发执行
-	rootInode  *gofuse.Inode // 根 inode，用于按内核目录树解析 rename 后的动态路径
-	rootRemote string        // 远端根路径
+	fetchCtx   context.Context // 共享回源上下文：调用者取消不应取消其他等待者
+	quota      *quotaCache     // 配额缓存（Statfs 用）
+	refreshMu  sync.Mutex      // 保护后台目录刷新不并发执行
+	rootInode  *gofuse.Inode   // 根 inode，用于按内核目录树解析 rename 后的动态路径
+	rootRemote string          // 远端根路径
+	renameMu   sync.RWMutex    // rename 与 commit 路径解析/上传互斥
 	// 下载/上传追踪回调（可选，由 Mount 注入）
 	onTrackDownload func(path string, bytes int64)
 	onTrackUpload   func(path string, bytes int64)
@@ -156,13 +158,14 @@ func newContext(opts config.MountOptions, cloudFS mount.CloudFS) *baiduFSContext
 		opts.HttpTimeout = 120 * time.Second
 	}
 	return &baiduFSContext{
-		opts:    opts,
-		cloudFS: cloudFS,
-		meta:    cache.NewMetadataCache(opts.AccountKey, opts.MetadataTTL, opts.DirTTL, 5*time.Second),
-		blocks:  cache.NewBlockCache(opts.AccountKey, opts.BlockCacheSize, opts.ReadBlockSize),
-		disk:    cache.NewDiskCache(opts.CacheDir, opts.DiskCacheSize),
-		sched:   download.NewScheduler(opts.MaxParallel, opts.HttpTimeout, opts.CurlTimeout),
-		quota:   newQuotaCache(5 * time.Minute),
+		opts:     opts,
+		cloudFS:  cloudFS,
+		fetchCtx: context.Background(),
+		meta:     cache.NewMetadataCache(opts.AccountKey, opts.MetadataTTL, opts.DirTTL, 5*time.Second),
+		blocks:   cache.NewBlockCache(opts.AccountKey, opts.BlockCacheSize, opts.ReadBlockSize),
+		disk:     cache.NewDiskCache(opts.CacheDir, opts.DiskCacheSize),
+		sched:    download.NewScheduler(opts.MaxParallel, opts.HttpTimeout, opts.CurlTimeout),
+		quota:    newQuotaCache(5 * time.Minute),
 	}
 }
 
@@ -212,15 +215,34 @@ func (n *fileNode) remotePathStatus() (string, bool) {
 	return n.fs.resolveRemotePath(n.EmbeddedInode(), n.path)
 }
 
+// remotePathStatusLocked 在 commit 期间持有 rename 读锁，返回释放函数。
+// renamePath 持有写锁，从而保证“远端 rename 已完成、内核树尚未更新”的窗口内
+// commit 不会解析到旧路径。
+func (n *fileNode) remotePathStatusLocked() (string, bool, func()) {
+	n.fs.renameMu.RLock()
+	p, linked := n.fs.resolveRemotePath(n.EmbeddedInode(), n.path)
+	if !linked {
+		n.fs.renameMu.RUnlock()
+		return p, false, func() {}
+	}
+	return p, true, n.fs.renameMu.RUnlock
+}
+
 // attachWriterPathProvider 让 commit 时动态解析路径：rename 后写新路径，
 // unlink 后丢弃未提交数据。
 type writerPathProvider interface {
-	SetPathProvider(func() (string, bool))
+	SetPathProvider(func() (string, bool, func()))
+}
+
+// zeroStartProvider 由 writer 提供最近一次 shrink/提交位置；
+// 写句柄读取时 >= 该位置必须补零，不能回填旧远端。
+type zeroStartProvider interface {
+	ZeroStart() (int64, bool)
 }
 
 func attachWriterPathProvider(w mount.RemoteWriter, n *fileNode) {
 	if p, ok := w.(writerPathProvider); ok {
-		p.SetPathProvider(n.remotePathStatus)
+		p.SetPathProvider(n.remotePathStatusLocked)
 	}
 }
 
@@ -266,6 +288,7 @@ func Mount(opts config.MountOptions, cloudFS mount.CloudFS) (*fuse.Server, func(
 
 	// 挂载生命周期 ctx：所有后台上传随取消而终止（卸载/退出时由 shutdownFn 触发）
 	mountCtx, mountCancel := context.WithCancel(context.Background())
+	ctx.fetchCtx = mountCtx
 
 	// CDN 下载需要 BDUSS Cookie 认证
 	if opts.BDUSS != "" {
@@ -300,6 +323,7 @@ func Mount(opts config.MountOptions, cloudFS mount.CloudFS) (*fuse.Server, func(
 			SingleThreaded: false, // Phase 3: 启用并发 FUSE 操作
 			MaxWrite:       1 << 20,
 			MaxBackground:  64, // 允许足够多的并发请求排队，避免顺序读被 stat 阻塞
+			Options:        mountOptions(opts),
 		},
 		NullPermissions: true,
 		EntryTimeout:    durationPtr(opts.MetadataTTL),
@@ -330,11 +354,14 @@ func Mount(opts config.MountOptions, cloudFS mount.CloudFS) (*fuse.Server, func(
 			stopDiskFlush()
 
 			if ctx.bfs != nil {
-				drainTimeout := opts.CommitTimeout
-				if drainTimeout <= 0 {
-					drainTimeout = 30 * time.Second
+				var drainCtx context.Context
+				var cancel context.CancelFunc
+				if opts.CommitTimeout > 0 {
+					drainCtx, cancel = context.WithTimeout(context.Background(), opts.CommitTimeout)
+				} else {
+					// 0 = 不限：由调用方/系统服务负责最终终止。
+					drainCtx, cancel = context.WithCancel(context.Background())
 				}
-				drainCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
 				if err := ctx.bfs.WaitCommits(drainCtx); err != nil {
 					log.Printf("shutdown: 等待在途上传超时（%v），未完成项保留 staging 供 recover", err)
 				}
@@ -350,6 +377,14 @@ func Mount(opts config.MountOptions, cloudFS mount.CloudFS) (*fuse.Server, func(
 }
 
 func durationPtr(d time.Duration) *time.Duration { return &d }
+
+// mountOptions 在只读模式给内核也加 ro，避免仅靠 handler 层拦截。
+func mountOptions(opts config.MountOptions) []string {
+	if !opts.EnableWrite {
+		return []string{"ro"}
+	}
+	return nil
+}
 
 // ============================================================
 // 后台目录刷新
@@ -535,7 +570,7 @@ func (ctx *baiduFSContext) startRefreshSocket(opts config.MountOptions) func() {
 // handleRefreshConn 处理单个刷新连接。
 func (ctx *baiduFSContext) handleRefreshConn(conn net.Conn, opts config.MountOptions) {
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(10 * time.Second)) // 防止客户端不关连接导致永久阻塞
+	conn.SetDeadline(time.Now().Add(60 * time.Second)) // 全量刷新可能超过 10s，留足响应时间
 
 	var req refreshRequest
 	decoder := json.NewDecoder(conn)
@@ -660,6 +695,9 @@ func (n *BaiduFS) Unlink(ctx context.Context, name string) syscall.Errno {
 
 // Rmdir 删除根目录下的空目录。
 func (n *BaiduFS) Rmdir(ctx context.Context, name string) syscall.Errno {
+	if n.GetChild(name) != nil {
+		return syscall.ENOTEMPTY
+	}
 	return n.fs.removePath(ctx, n.childPath(name), true)
 }
 
@@ -677,39 +715,42 @@ func (n *BaiduFS) Rename(ctx context.Context, name string, newParent gofuse.Inod
 }
 
 func (n *BaiduFS) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
+	return n.fs.statfs(ctx, out)
+}
+
+// statfs 由根/目录/文件节点共享，避免子目录 df 返回全 0。
+func (fs *baiduFSContext) statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
 	// 配额缓存：5min TTL，避免频繁 API 调用
-	if stats, ok := n.fs.quota.Get(); ok {
-		out.Blocks = uint64(stats.Total / 512)
-		out.Bfree = uint64(stats.Free / 512)
-		out.Bavail = uint64(stats.Free / 512)
-		out.Bsize = 512
-		out.NameLen = 255
-		out.Frsize = 512
+	if stats, ok := fs.quota.Get(); ok {
+		fillStatfs(out, stats)
 		return 0
 	}
 
-	stats, err := n.fs.cloudFS.StatFS(ctx)
+	stats, err := fs.cloudFS.StatFS(ctx)
 	if err != nil {
 		return mount.BaiduErrorToErrno(err)
 	}
-	n.fs.quota.Set(stats)
+	fs.quota.Set(stats)
+	fillStatfs(out, stats)
+	return 0
+}
 
+func fillStatfs(out *fuse.StatfsOut, stats *mount.FSStats) {
 	out.Blocks = uint64(stats.Total / 512)
 	out.Bfree = uint64(stats.Free / 512)
 	out.Bavail = uint64(stats.Free / 512)
 	out.Bsize = 512
 	out.NameLen = 255
 	out.Frsize = 512
-	return 0
 }
 
 func (n *BaiduFS) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*gofuse.Inode, syscall.Errno) {
-	return n.fs.mkdirChild(ctx, n.EmbeddedInode(), n.rootPath, name, out)
+	return n.fs.mkdirChild(ctx, n.EmbeddedInode(), n.rootPath, name, mode, out)
 }
 
 // Create 创建新文件（FUSE write 路径入口）。
 func (n *BaiduFS) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*gofuse.Inode, gofuse.FileHandle, uint32, syscall.Errno) {
-	return n.fs.createFile(ctx, n.EmbeddedInode(), n.rootPath, name, flags, out)
+	return n.fs.createFile(ctx, n.EmbeddedInode(), n.rootPath, name, flags, mode, out)
 }
 
 // Mknod 兜底：某些系统调 mknod 而非 create 创建普通文件。
@@ -735,8 +776,13 @@ func (n *dirNode) Getattr(ctx context.Context, f gofuse.FileHandle, out *fuse.At
 	out.Attr.Mode = syscall.S_IFDIR | 0755
 	out.Attr.Nlink = 2
 	out.Attr.Size = 4096
+	out.Attr.Mtime = uint64(time.Now().Unix())
 	out.AttrValid = uint64(n.fs.opts.DirTTL / time.Second)
 	return 0
+}
+
+func (n *dirNode) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
+	return n.fs.statfs(ctx, out)
 }
 
 func (n *dirNode) Readdir(ctx context.Context) (gofuse.DirStream, syscall.Errno) {
@@ -760,15 +806,19 @@ func (n *dirNode) Rename(ctx context.Context, name string, newParent gofuse.Inod
 	return n.fs.renamePath(ctx, joinPath(oldParent, name), newPath, oldParent, newDirPath)
 }
 
-// Linux renameat2 flags：RENAME_NOREPLACE=1，RENAME_EXCHANGE=2。
+// Linux renameat2 flags：RENAME_NOREPLACE=1，RENAME_EXCHANGE=2，RENAME_WHITEOUT=4。
 const (
 	renameNoReplace = 1
 	renameExchange  = 2
+	renameWhiteout  = 4
 )
 
 func (fs *baiduFSContext) checkRenameFlags(ctx context.Context, newPath string, flags uint32) syscall.Errno {
 	if flags&renameExchange != 0 {
 		return syscall.EINVAL // 远端 API 不支持原子交换
+	}
+	if flags&renameWhiteout != 0 {
+		return syscall.EINVAL // 远端 API 不支持 whiteout
 	}
 	if flags&renameNoReplace != 0 {
 		if _, err := fs.cloudFS.Stat(ctx, newPath); err == nil {
@@ -783,6 +833,12 @@ func (fs *baiduFSContext) checkRenameFlags(ctx context.Context, newPath string, 
 // renamePath 统一处理同目录/跨目录 rename：只有确认目标已存在才删除目标；
 // 其余错误直接返回 errno，绝不因为网络失败先删用户文件。
 func (fs *baiduFSContext) renamePath(ctx context.Context, oldPath, newPath, oldParent, newParent string) syscall.Errno {
+	if !fs.opts.EnableWrite {
+		return syscall.EROFS
+	}
+	// 与 commit 的路径解析/上传互斥：避免 rename 成功但 commit 仍写旧路径。
+	fs.renameMu.Lock()
+	defer fs.renameMu.Unlock()
 	if oldPath == newPath {
 		return 0 // POSIX: 同一路径 rename 是 no-op；不能走 EEXIST 的删除目标分支
 	}
@@ -884,7 +940,7 @@ renamed:
 }
 
 func (n *dirNode) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*gofuse.Inode, syscall.Errno) {
-	return n.fs.mkdirChild(ctx, n.EmbeddedInode(), n.remotePath(), name, out)
+	return n.fs.mkdirChild(ctx, n.EmbeddedInode(), n.remotePath(), name, mode, out)
 }
 
 // Unlink 删除文件。
@@ -894,12 +950,15 @@ func (n *dirNode) Unlink(ctx context.Context, name string) syscall.Errno {
 
 // Rmdir 删除空目录。
 func (n *dirNode) Rmdir(ctx context.Context, name string) syscall.Errno {
+	if n.GetChild(name) != nil {
+		return syscall.ENOTEMPTY
+	}
 	return n.fs.removePath(ctx, joinPath(n.remotePath(), name), true)
 }
 
 // Create 在子目录中创建新文件。
 func (n *dirNode) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*gofuse.Inode, gofuse.FileHandle, uint32, syscall.Errno) {
-	return n.fs.createFile(ctx, n.EmbeddedInode(), n.remotePath(), name, flags, out)
+	return n.fs.createFile(ctx, n.EmbeddedInode(), n.remotePath(), name, flags, mode, out)
 }
 
 // Mknod 兜底：某些系统调 mknod 而非 create 创建普通文件。
@@ -922,6 +981,8 @@ type fileNode struct {
 	// 并发写保护：跟踪活跃写 handle（同文件多 fd 写 → EBUSY）
 	writers     map[*writeFileHandle]struct{}
 	opening     bool
+	closing     int           // Release 已移除 writer、commit 尚未完成的句柄数
+	idle        chan struct{} // closing 归零时关闭，供新 open 等待
 	writersMu   sync.Mutex
 	prefetching atomic.Bool
 	statMu      sync.Mutex
@@ -940,6 +1001,14 @@ func (n *fileNode) removeWriter(h *writeFileHandle) {
 	n.writersMu.Lock()
 	delete(n.writers, h)
 	n.writersMu.Unlock()
+}
+
+// hasActiveWriter 判断是否有写句柄/正在打开写句柄。
+// 有活跃写时 Getattr 不得用远端旧版本覆盖本地未提交元数据。
+func (n *fileNode) hasActiveWriter() bool {
+	n.writersMu.Lock()
+	defer n.writersMu.Unlock()
+	return n.opening || len(n.writers) > 0
 }
 
 func (n *fileNode) setSize(size int64) {
@@ -968,14 +1037,14 @@ type writeFileHandle struct {
 	reader mount.RemoteReader // 写洞回填用（per-handle，不共享）
 }
 
-func (n *fileNode) Getattr(ctx context.Context, f gofuse.FileHandle, out *fuse.AttrOut) syscall.Errno {
-	// 超过 MetadataTTL 后回源一次，保证网页端/其它客户端修改可见。
+func (n *fileNode) Getattr(ctx context.Context, f gofuse.FileHandle, out *fuse.AttrOut) syscall.Errno { // 超过 MetadataTTL 后回源一次，保证网页端/其它客户端修改可见。
 	path := n.remotePath()
+	activeWriter := n.hasActiveWriter()
 	n.statMu.Lock()
 	n.mu.RLock()
 	stale := n.entry == nil || time.Since(n.entryAt) > n.fs.opts.MetadataTTL
 	n.mu.RUnlock()
-	if stale {
+	if stale && !activeWriter {
 		e, err := n.fs.cloudFS.Stat(ctx, path)
 		if err == nil {
 			if e == nil {
@@ -1013,6 +1082,10 @@ func (n *fileNode) Getattr(ctx context.Context, f gofuse.FileHandle, out *fuse.A
 	return 0
 }
 
+func (n *fileNode) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
+	return n.fs.statfs(ctx, out)
+}
+
 func (n *fileNode) Open(ctx context.Context, flags uint32) (handle gofuse.FileHandle, openedFlags uint32, errno syscall.Errno) {
 	return n.openAt(ctx, n.remotePath(), flags)
 }
@@ -1020,9 +1093,20 @@ func (n *fileNode) Open(ctx context.Context, flags uint32) (handle gofuse.FileHa
 // openAt 用显式远端路径打开。createFile 复用它时节点尚未 NewInode，
 // 不能调用 remotePath（go-fuse Inode 尚未初始化，Path 会 panic）。
 func (n *fileNode) openAt(ctx context.Context, path string, flags uint32) (handle gofuse.FileHandle, openedFlags uint32, errno syscall.Errno) {
+	var acquiredWriter mount.RemoteWriter
+	var acquiredReader mount.RemoteReader
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("Open %s: PANIC recovered: %v", path, r)
+			if acquiredReader != nil {
+				_ = acquiredReader.Close()
+			}
+			if acquiredWriter != nil {
+				_ = acquiredWriter.Close(context.Background())
+			}
+			n.writersMu.Lock()
+			n.opening = false
+			n.writersMu.Unlock()
 			errno = syscall.EIO
 			handle = nil
 		}
@@ -1040,16 +1124,29 @@ func (n *fileNode) openAt(ctx context.Context, path string, flags uint32) (handl
 		}
 
 		// 锁只保护 writers map 与 opening 占位，绝不跨网络调用。
-		n.writersMu.Lock()
-		if n.writers == nil {
-			n.writers = make(map[*writeFileHandle]struct{})
-		}
-		if n.opening || len(n.writers) > 0 {
+		for {
+			n.writersMu.Lock()
+			if n.writers == nil {
+				n.writers = make(map[*writeFileHandle]struct{})
+			}
+			if n.opening || len(n.writers) > 0 {
+				n.writersMu.Unlock()
+				return nil, 0, syscall.EBUSY
+			}
+			if n.closing > 0 && n.idle != nil {
+				idle := n.idle
+				n.writersMu.Unlock()
+				select {
+				case <-idle:
+					continue
+				case <-ctx.Done():
+					return nil, 0, mount.BaiduErrorToErrno(ctx.Err())
+				}
+			}
+			n.opening = true
 			n.writersMu.Unlock()
-			return nil, 0, syscall.EBUSY
+			break
 		}
-		n.opening = true
-		n.writersMu.Unlock()
 
 		writer, err := n.fs.cloudFS.CreateWriter(ctx, path)
 		if err != nil {
@@ -1058,6 +1155,7 @@ func (n *fileNode) openAt(ctx context.Context, path string, flags uint32) (handl
 			n.writersMu.Unlock()
 			return nil, 0, mount.BaiduErrorToErrno(err)
 		}
+		acquiredWriter = writer
 		attachWriterPathProvider(writer, n)
 
 		var reader mount.RemoteReader
@@ -1089,6 +1187,7 @@ func (n *fileNode) openAt(ctx context.Context, path string, flags uint32) (handl
 				writer.Close(ctx)
 				return nil, 0, mount.BaiduErrorToErrno(rerr)
 			}
+			acquiredReader = r
 			reader = r
 			writer.SetReader(r)
 			writer.SetTargetSize(r.Size())
@@ -1127,6 +1226,7 @@ func (n *fileNode) openAt(ctx context.Context, path string, flags uint32) (handl
 		log.Printf("Open %s: OpenRead failed: %v", path, err)
 		return nil, 0, mount.BaiduErrorToErrno(err)
 	}
+	acquiredReader = r
 	return &readFileHandle{node: n, reader: r, streak: cache.NewStreak()}, 0, 0
 }
 
@@ -1159,7 +1259,7 @@ func (h *readFileHandle) Read(ctx context.Context, buf []byte, off int64) (resul
 		return fuse.ReadResultData(nil), 0 // EOF
 	}
 
-	h.streak.Advance(pathHash(n.remotePath()), off+int64(size))
+	h.streak.AdvanceRead(pathHash(n.remotePath()), off, off+int64(size))
 
 	blockSize := n.fs.opts.ReadBlockSize
 	blockOff := off / blockSize * blockSize
@@ -1233,18 +1333,6 @@ func (fs *baiduFSContext) readBlock(ctx context.Context, r mount.RemoteReader, b
 	if blockOff < 0 || blockOff >= r.Size() {
 		return nil, nil
 	}
-	key := cache.BlockKeyFromPath(fs.opts.AccountKey, r.FSID(), r.Size(), r.Mtime(), blockOff)
-	key.Epoch = readerCacheEpoch(r)
-	if fs.blockEpochCurrent(r) {
-		if data, ok := fs.blocks.Get(key); ok {
-			return data, nil
-		}
-		if data, ok := fs.disk.Get(key); ok {
-			fs.blocks.Put(key, data)
-			return data, nil
-		}
-	}
-
 	fetchSize := fs.opts.ReadBlockSize
 	if remain := r.Size() - blockOff; fetchSize > remain {
 		fetchSize = remain
@@ -1252,19 +1340,47 @@ func (fs *baiduFSContext) readBlock(ctx context.Context, r mount.RemoteReader, b
 	if fetchSize <= 0 {
 		return nil, nil
 	}
+	key := cache.BlockKeyFromPath(fs.opts.AccountKey, r.FSID(), r.Size(), r.Mtime(), blockOff)
+	key.Epoch = readerCacheEpoch(r)
+	key.BlockSize = fs.opts.ReadBlockSize
 
-	v, err, _ := fs.blockGroup.Do(key.String(), func() (interface{}, error) {
-		// 等锁期间可能已被其它 goroutine 填充。
-		if fs.blockEpochCurrent(r) {
-			if data, ok := fs.blocks.Get(key); ok {
-				return data, nil
-			}
-			if data, ok := fs.disk.Get(key); ok {
-				fs.blocks.Put(key, data)
-				return data, nil
-			}
+	// 缓存命中必须校验长度：改变 --read-block-size 后，旧磁盘块 key 可能相同，
+	// 但长度更短；直接返回会导致 Read 提前 EOF。
+	cacheHit := func() ([]byte, bool) {
+		if !fs.blockEpochCurrent(r) {
+			return nil, false
 		}
-		data, ferr := r.ReadAt(ctx, blockOff, int(fetchSize))
+		if data, ok := fs.blocks.Get(key); ok {
+			if int64(len(data)) == fetchSize {
+				return data, true
+			}
+			fs.blocks.Invalidate(key)
+		}
+		if data, ok := fs.disk.Get(key); ok {
+			if int64(len(data)) == fetchSize {
+				fs.blocks.Put(key, data)
+				return data, true
+			}
+			fs.disk.Invalidate(key)
+		}
+		return nil, false
+	}
+	if data, ok := cacheHit(); ok {
+		return data, nil
+	}
+
+	resCh := fs.blockGroup.DoChan(key.String(), func() (interface{}, error) {
+		// 等锁期间可能已被其它 goroutine 填充。
+		if data, ok := cacheHit(); ok {
+			return data, nil
+		}
+		fetchCtx := fs.fetchCtx
+		if fetchCtx == nil {
+			fetchCtx = context.Background()
+		}
+		fetchCtx, cancel := context.WithTimeout(fetchCtx, 60*time.Second)
+		defer cancel()
+		data, ferr := r.ReadAt(fetchCtx, blockOff, int(fetchSize))
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -1278,14 +1394,20 @@ func (fs *baiduFSContext) readBlock(ctx context.Context, r mount.RemoteReader, b
 		}
 		return data, nil
 	})
-	if err != nil {
-		return nil, err
+
+	select {
+	case res := <-resCh:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		data, _ := res.Val.([]byte)
+		if len(data) != int(fetchSize) {
+			return nil, download.ErrShortRead
+		}
+		return data, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	data, _ := v.([]byte)
-	if len(data) != int(fetchSize) {
-		return nil, download.ErrShortRead
-	}
-	return data, nil
 }
 
 // readRange 通过 readBlock 读取 [off,end)，用于写句柄的远端回源。
@@ -1390,6 +1512,11 @@ func (h *writeFileHandle) readFromWriter(ctx context.Context, off int64, size in
 	if remoteEnd > r.Size() {
 		remoteEnd = r.Size()
 	}
+	if zs, ok := h.writer.(zeroStartProvider); ok {
+		if z, set := zs.ZeroStart(); set && remoteEnd > z {
+			remoteEnd = z
+		}
+	}
 	var rest []byte
 	if start < remoteEnd {
 		var rerr error
@@ -1416,6 +1543,7 @@ func (n *fileNode) prefetch(r mount.RemoteReader, blockOff int64) {
 	}
 	key := cache.BlockKeyFromPath(n.fs.opts.AccountKey, r.FSID(), r.Size(), r.Mtime(), blockOff)
 	key.Epoch = readerCacheEpoch(r)
+	key.BlockSize = n.fs.opts.ReadBlockSize
 	if n.fs.blocks.Has(key) || n.fs.disk.Has(key) {
 		return
 	}
@@ -1433,7 +1561,26 @@ func (n *fileNode) Release(ctx context.Context, f gofuse.FileHandle) syscall.Err
 			_ = h.reader.Close()
 		}
 	case *writeFileHandle:
-		n.removeWriter(h)
+		// 先把 writer 从活跃集合移到 closing：新 open 等待 commit 完成，
+		// 而不是立刻拿到 EBUSY。
+		n.writersMu.Lock()
+		delete(n.writers, h)
+		n.closing++
+		if n.idle == nil {
+			n.idle = make(chan struct{})
+		}
+		idle := n.idle
+		n.writersMu.Unlock()
+		defer func() {
+			n.writersMu.Lock()
+			n.closing--
+			if n.closing == 0 && idle != nil {
+				close(idle)
+				n.idle = nil
+			}
+			n.writersMu.Unlock()
+		}()
+
 		if h.writer != nil {
 			// writer 拥有 reader 生命周期；Release 不再对 h.reader 二次 Close。
 			if err := h.writer.Close(ctx); err != nil {
@@ -1469,10 +1616,26 @@ func (n *fileNode) Setattr(ctx context.Context, f gofuse.FileHandle, in *fuse.Se
 
 	// 保留 mtime：rsync 等工具写入后会 utimensat，不记录会导致全量重传死循环。
 	// 远端接口不保证可写 mtime，至少要在本地元数据缓存内保持到 TTL 之后。
-	if in.Valid&(fuse.FATTR_MTIME) != 0 {
+	if in.Valid&(fuse.FATTR_MTIME|fuse.FATTR_MTIME_NOW) != 0 {
+		if mt, ok := in.GetMTime(); ok {
+			n.mu.Lock()
+			if n.entry != nil {
+				n.entry.MtimeSec = mt.Unix()
+			}
+			n.entryAt = time.Now()
+			snapshot := cloneEntry(n.entry)
+			n.mu.Unlock()
+			if snapshot != nil {
+				n.fs.meta.Set(n.remotePath(), snapshot)
+			}
+		}
+	}
+
+	// chmod：远端不支持，但本地必须保持一致的可见属性。
+	if mode, ok := in.GetMode(); ok {
 		n.mu.Lock()
 		if n.entry != nil {
-			n.entry.MtimeSec = int64(in.Mtime)
+			n.entry.Mode = mode
 		}
 		n.entryAt = time.Now()
 		snapshot := cloneEntry(n.entry)
@@ -1485,13 +1648,17 @@ func (n *fileNode) Setattr(ctx context.Context, f gofuse.FileHandle, in *fuse.Se
 	// 刷新当前属性（字段必须在锁内读取，entry 本身可能被并发替换）。
 	n.mu.RLock()
 	var size, mtime int64
+	mode := uint32(0644)
 	if n.entry != nil {
 		size, mtime = n.entry.Size, n.entry.MtimeSec
+		if n.entry.Mode != 0 {
+			mode = n.entry.Mode & 07777
+		}
 	}
 	n.mu.RUnlock()
 	out.Attr.Size = uint64(size)
 	out.Attr.Mtime = uint64(mtime)
-	out.Attr.Mode = syscall.S_IFREG | 0644
+	out.Attr.Mode = syscall.S_IFREG | mode
 	out.Attr.Nlink = 1
 	return 0
 }
@@ -1505,10 +1672,21 @@ func (h *writeFileHandle) Write(ctx context.Context, data []byte, off int64) (ui
 	// 更新 entry.Size（Getattr 依赖此值，否则 cat 看到 size=0 不读取）
 	newEnd := off + int64(len(data))
 	n.mu.Lock()
-	if n.entry != nil && newEnd > n.entry.Size {
-		n.entry.Size = newEnd
+	if n.entry != nil {
+		if newEnd > n.entry.Size {
+			n.entry.Size = newEnd
+		}
+		// 写期间至少让 mtime 前进，避免 stat 看到旧时间后触发工具重传。
+		n.entry.MtimeSec = time.Now().Unix()
+	}
+	var snapshot *mount.RemoteEntry
+	if n.entry != nil {
+		snapshot = cloneEntry(n.entry)
 	}
 	n.mu.Unlock()
+	if snapshot != nil {
+		n.fs.meta.Set(n.remotePath(), snapshot)
+	}
 	return uint32(len(data)), 0
 }
 
@@ -1670,7 +1848,10 @@ func dirStream(entries []*mount.RemoteEntry) gofuse.DirStream {
 	return gofuse.NewListDirStream(r)
 }
 
-func (fs *baiduFSContext) mkdirChild(ctx context.Context, parent *gofuse.Inode, parentPath, name string, out *fuse.EntryOut) (*gofuse.Inode, syscall.Errno) {
+func (fs *baiduFSContext) mkdirChild(ctx context.Context, parent *gofuse.Inode, parentPath, name string, mode uint32, out *fuse.EntryOut) (*gofuse.Inode, syscall.Errno) {
+	if !fs.opts.EnableWrite {
+		return nil, syscall.EROFS
+	}
 	childPath := joinPath(parentPath, name)
 	// API 层把 EEXIST 视为幂等成功；FUSE 的 mkdir(2) 仍需向用户返回 EEXIST。
 	if e, err := fs.cloudFS.Stat(ctx, childPath); err == nil && e != nil {
@@ -1681,7 +1862,10 @@ func (fs *baiduFSContext) mkdirChild(ctx context.Context, parent *gofuse.Inode, 
 	if err := fs.cloudFS.Mkdir(ctx, childPath); err != nil {
 		return nil, mount.BaiduErrorToErrno(err)
 	}
-	entry := &mount.RemoteEntry{Path: childPath, Name: name, IsDir: true, Mode: 0755}
+	entry := &mount.RemoteEntry{Path: childPath, Name: name, IsDir: true, Mode: mode & 07777, MtimeSec: time.Now().Unix()}
+	if entry.Mode == 0 {
+		entry.Mode = 0755
+	}
 	fs.meta.Set(childPath, entry)
 	fs.meta.InvalidateParent(childPath)
 	child := parent.NewInode(ctx, &dirNode{fs: fs, path: childPath}, stableAttr(entry))
@@ -1719,7 +1903,7 @@ func cloneEntry(e *mount.RemoteEntry) *mount.RemoteEntry {
 	return &c
 }
 
-func (fs *baiduFSContext) createFile(ctx context.Context, parent *gofuse.Inode, parentPath, name string, flags uint32, out *fuse.EntryOut) (*gofuse.Inode, gofuse.FileHandle, uint32, syscall.Errno) {
+func (fs *baiduFSContext) createFile(ctx context.Context, parent *gofuse.Inode, parentPath, name string, flags, mode uint32, out *fuse.EntryOut) (*gofuse.Inode, gofuse.FileHandle, uint32, syscall.Errno) {
 	if !fs.opts.EnableWrite {
 		return nil, 0, 0, syscall.EROFS
 	}
@@ -1758,7 +1942,10 @@ func (fs *baiduFSContext) createFile(ctx context.Context, parent *gofuse.Inode, 
 	}
 	// 新文件即使没有写入也必须在 close 时落一个 0 字节远端文件（touch 语义）。
 	writer.MarkDirty()
-	entry := &mount.RemoteEntry{Path: childPath, Name: name, IsDir: false, Mode: 0644}
+	entry := &mount.RemoteEntry{Path: childPath, Name: name, IsDir: false, Mode: mode & 07777, MtimeSec: time.Now().Unix()}
+	if entry.Mode == 0 {
+		entry.Mode = 0644
+	}
 	node := &fileNode{fs: fs, path: childPath, entry: entry, entryAt: time.Now()}
 	child := parent.NewInode(ctx, node, stableAttr(entry))
 	setEntryOutFile(out, child, entry)
@@ -1800,7 +1987,10 @@ func (fs *baiduFSContext) mknodFile(ctx context.Context, parent *gofuse.Inode, p
 		return nil, mount.BaiduErrorToErrno(err)
 	}
 
-	entry := &mount.RemoteEntry{Path: childPath, Name: name, IsDir: false, Size: 0, Mode: 0644}
+	entry := &mount.RemoteEntry{Path: childPath, Name: name, IsDir: false, Size: 0, Mode: mode & 07777, MtimeSec: time.Now().Unix()}
+	if entry.Mode == 0 {
+		entry.Mode = 0644
+	}
 	node := &fileNode{fs: fs, path: childPath, entry: entry, entryAt: time.Now()}
 	child := parent.NewInode(ctx, node, stableAttr(entry))
 	setEntryOutFile(out, child, entry)
@@ -1810,15 +2000,17 @@ func (fs *baiduFSContext) mknodFile(ctx context.Context, parent *gofuse.Inode, p
 }
 
 func (fs *baiduFSContext) removePath(ctx context.Context, path string, isDir bool) syscall.Errno {
+	if !fs.opts.EnableWrite {
+		return syscall.EROFS
+	}
 	// 删除前确认类型：unlink 绝不能落到目录上（百度 delete 可能递归）。
 	entry, serr := fs.cloudFS.Stat(ctx, path)
 	if serr != nil {
 		errno := mount.BaiduErrorToErrno(serr)
 		if errno == syscall.ENOENT {
-			// 幂等：目标已经不存在视为成功；仍要清掉可能残留的缓存，
-			// 否则后续 lookup 会在 TTL 内继续命中旧条目。
+			// POSIX unlink/rmdir 对不存在目标返回 ENOENT；仍清掉可能残留的缓存。
 			fs.invalidateRemoved(path, isDir)
-			return 0
+			return syscall.ENOENT
 		}
 		return errno
 	}
@@ -1842,7 +2034,7 @@ func (fs *baiduFSContext) removePath(ctx context.Context, path string, isDir boo
 			errno := mount.BaiduErrorToErrno(derr)
 			if errno == syscall.ENOENT {
 				fs.invalidateRemoved(path, isDir)
-				return 0
+				return syscall.ENOENT
 			}
 			log.Printf("Rmdir %s: readdir failed: %v", path, derr)
 			return errno
@@ -1851,9 +2043,9 @@ func (fs *baiduFSContext) removePath(ctx context.Context, path string, isDir boo
 	if err := fs.cloudFS.Remove(ctx, path); err != nil {
 		errno := mount.BaiduErrorToErrno(err)
 		if errno == syscall.ENOENT {
-			// 幂等：目标已经不存在视为成功。
+			// POSIX：目标已不存在时返回 ENOENT。
 			fs.invalidateRemoved(path, isDir)
-			return 0
+			return syscall.ENOENT
 		}
 		if isDir && errno == syscall.EEXIST {
 			return syscall.ENOTEMPTY
@@ -1903,10 +2095,19 @@ func (n *BaiduFS) childPath(name string) string {
 func setEntryOut(out *fuse.EntryOut, child *gofuse.Inode, entry *mount.RemoteEntry) {
 	out.Attr.Ino = child.StableAttr().Ino
 	if entry.IsDir {
-		out.Attr.Mode = uint32(syscall.S_IFDIR) | 0755
+		mode := entry.Mode & 07777
+		if mode == 0 {
+			mode = 0755
+		}
+		out.Attr.Mode = uint32(syscall.S_IFDIR) | mode
 		out.Attr.Nlink = 2
+		out.Attr.Mtime = uint64(entry.MtimeSec)
 	} else {
-		out.Attr.Mode = uint32(syscall.S_IFREG) | 0644
+		mode := entry.Mode & 07777
+		if mode == 0 {
+			mode = 0644
+		}
+		out.Attr.Mode = uint32(syscall.S_IFREG) | mode
 		out.Attr.Size = uint64(entry.Size)
 		out.Attr.Mtime = uint64(entry.MtimeSec)
 		out.Attr.Nlink = 1
@@ -1915,7 +2116,11 @@ func setEntryOut(out *fuse.EntryOut, child *gofuse.Inode, entry *mount.RemoteEnt
 
 func setEntryOutFile(out *fuse.EntryOut, child *gofuse.Inode, entry *mount.RemoteEntry) {
 	out.Attr.Ino = child.StableAttr().Ino
-	out.Attr.Mode = uint32(syscall.S_IFREG) | 0644
+	mode := entry.Mode & 07777
+	if mode == 0 {
+		mode = 0644
+	}
+	out.Attr.Mode = uint32(syscall.S_IFREG) | mode
 	out.Attr.Size = uint64(entry.Size)
 	out.Attr.Mtime = uint64(entry.MtimeSec)
 	out.Attr.Nlink = 1

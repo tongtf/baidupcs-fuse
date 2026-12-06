@@ -41,7 +41,10 @@ type MountOptions struct {
 
 // DefaultOptions 返回默认配置（VIP 优化）。
 func DefaultOptions() MountOptions {
-	home, _ := os.UserHomeDir()
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		home = os.TempDir()
+	}
 	return MountOptions{
 		RemotePath:         "/",
 		CacheDir:           filepath.Join(home, ".cache", "baidupcs-fuse"),

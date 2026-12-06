@@ -243,6 +243,7 @@ func TestPrefetch_BoundsAndDedup(t *testing.T) {
 		t.Fatalf("prefetch read=%d", reader.readAt)
 	}
 	key := cache.BlockKeyFromPath(fsctx.opts.AccountKey, 5, 8, 0, 0)
+	key.BlockSize = fsctx.opts.ReadBlockSize
 	if !fsctx.blocks.Has(key) {
 		t.Fatal("prefetched block not cached")
 	}
