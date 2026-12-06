@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,12 +19,24 @@ import (
 
 const (
 	defaultMaxFileSems = 1000 // per-file 信号量默认上限
+	// defaultMaxHTTP200Body 限制 CDN 忽略 Range 返回 200 时允许缓冲的最大 body。
+	// 超过该上限直接失败，避免为一个小 Range 请求把整个大文件读进内存（B-11）。
+	defaultMaxHTTP200Body = 64 << 20 // 64 MiB
 )
+
+// semRef 是 per-file 信号量的引用计数包装。
+// refs > 0 表示仍有 FetchRange 持有该信号量（包括已获取但尚未 acquire 的情况），
+// CleanupFileSems 只删除 refs==0 且 channel 为空的条目，避免并发下为同一 fsID 产生第二个
+// 信号量而突破 per-file 并发上限（B-14）。
+type semRef struct {
+	sem  chan struct{}
+	refs atomic.Int32
+}
 
 // Scheduler 下载调度器。per-file sem + 全局 QPS + Range GET。
 type Scheduler struct {
 	globalSem    chan struct{}
-	fileSems     sync.Map          // fsID → chan struct{}（容量=1，不 Delete, PLAN-010）
+	fileSems     sync.Map          // fsID → *semRef
 	extraHeaders map[string]string // 每次请求附加的 header（如 Cookie）
 	curlTimeout  time.Duration     // curl 单次下载超时
 	shutdownCtx  context.Context   // 全局 shutdown context，Shutdown() 取消后所有 curl 立即退出
@@ -38,6 +53,8 @@ type Scheduler struct {
 	perFileCap int          // 单文件最大并发 Range 数（默认1=串行；>1=并行，由 SetPerFileCap 开启）
 	semCount   atomic.Int64 // 当前 fileSems 中活跃条目计数
 	reqCounter atomic.Uint64
+	// maxHTTP200Body 200 fallback 允许接受的最大 body；0 表示使用默认值。
+	maxHTTP200Body int64
 }
 
 // fetchStat 记录单次 Range GET 的运行时信息，供状态监控与卡死检测使用。
@@ -59,14 +76,15 @@ func NewScheduler(maxParallel int, _ time.Duration, curlTimeout time.Duration) *
 	}
 	sCtx, sFn := context.WithCancel(context.Background())
 	return &Scheduler{
-		globalSem:   make(chan struct{}, maxParallel),
-		curlTimeout: curlTimeout,
-		perFileCap:  1, // 默认串行，需 SetPerFileCap(>1) 显式开启单文件并行
-		shutdownCtx: sCtx,
-		shutdownFn:  sFn,
-		activeCmds:  make(map[*exec.Cmd]struct{}),
-		fetchStats:  make(map[string]*fetchStat),
-		maxFileSems: defaultMaxFileSems,
+		globalSem:      make(chan struct{}, maxParallel),
+		curlTimeout:    curlTimeout,
+		perFileCap:     1, // 默认串行，需 SetPerFileCap(>1) 显式开启单文件并行
+		shutdownCtx:    sCtx,
+		shutdownFn:     sFn,
+		activeCmds:     make(map[*exec.Cmd]struct{}),
+		fetchStats:     make(map[string]*fetchStat),
+		maxFileSems:    defaultMaxFileSems,
+		maxHTTP200Body: defaultMaxHTTP200Body,
 	}
 }
 
@@ -137,12 +155,15 @@ func (s *Scheduler) IsShutdown() bool {
 }
 
 // SetExtraHeaders 设置每次请求附加的 header（如 Cookie）。
+// Header 通过 curl --config - 从 stdin 传入，不会出现在 argv 中（B-03）。
 func (s *Scheduler) SetExtraHeaders(headers map[string]string) {
 	s.extraHeaders = headers
 }
 
-func (s *Scheduler) getFileSem(fsID int64) chan struct{} {
-	// 检查容量，超限则清理
+// getFileSem 返回 fsID 对应的 per-file 信号量并增加引用计数。
+// 调用方（FetchRange）必须在结束使用后调用 releaseFileSem。
+func (s *Scheduler) getFileSem(fsID int64) *semRef {
+	// 检查容量，超限则清理。CleanupFileSems 会自行加 cleanupMu，不能在本函数持锁时调用。
 	if s.semCount.Load() > int64(s.maxFileSems) {
 		log.Printf("fileSems capacity exceeded (%d > %d), cleaning up", s.semCount.Load(), s.maxFileSems)
 		s.CleanupFileSems()
@@ -151,11 +172,29 @@ func (s *Scheduler) getFileSem(fsID int64) chan struct{} {
 	if cap < 1 {
 		cap = 1
 	}
-	val, loaded := s.fileSems.LoadOrStore(fsID, make(chan struct{}, cap))
-	if !loaded {
-		s.semCount.Add(1)
+
+	// 与 CleanupFileSems 串行化：避免刚 LoadOrStore 但尚未 refs.Add 时被删除，
+	// 导致同一 fsID 同时存在两个信号量。
+	s.cleanupMu.Lock()
+	defer s.cleanupMu.Unlock()
+	if val, ok := s.fileSems.Load(fsID); ok {
+		ref := val.(*semRef)
+		ref.refs.Add(1)
+		return ref
 	}
-	return val.(chan struct{})
+	ref := &semRef{sem: make(chan struct{}, cap)}
+	ref.refs.Add(1)
+	s.fileSems.Store(fsID, ref)
+	s.semCount.Add(1)
+	return ref
+}
+
+// releaseFileSem 减少 per-file 信号量引用计数；实际删除由 CleanupFileSems 完成。
+func (s *Scheduler) releaseFileSem(ref *semRef) {
+	if ref == nil {
+		return
+	}
+	ref.refs.Add(-1)
 }
 
 // SetPerFileCap 设置单文件最大并发 Range 数（默认 1=串行）。
@@ -173,13 +212,21 @@ func (s *Scheduler) SetMaxFileSems(max int) {
 	}
 }
 
+// SetMaxHTTP200Body 设置 200 fallback 允许接受的最大响应体（字节）。
+func (s *Scheduler) SetMaxHTTP200Body(n int64) {
+	if n > 0 {
+		s.maxHTTP200Body = n
+	}
+}
+
 // CleanupFileSems 清理无活跃使用者的 per-file 信号量，防止 sync.Map 无限增长。
+// 只有 refs==0（没有 FetchRange 持有）且 channel 为空（没有正在执行/等待的 acquire）时才删除。
 func (s *Scheduler) CleanupFileSems() {
 	s.cleanupMu.Lock()
 	defer s.cleanupMu.Unlock()
 	s.fileSems.Range(func(key, value interface{}) bool {
-		sem := value.(chan struct{})
-		if len(sem) == 0 {
+		ref := value.(*semRef)
+		if ref.refs.Load() == 0 && len(ref.sem) == 0 {
 			// CompareAndDelete 仅在我们真正删除成功时返回 true，并发清理不会重复对同一条目 -1。
 			if s.fileSems.CompareAndDelete(key, value) {
 				s.semCount.Add(-1)
@@ -195,7 +242,13 @@ func (s *Scheduler) FetchRange(ctx context.Context, fsID int64, dlink string, of
 	if length <= 0 {
 		return []byte{}, nil
 	}
-	fileSem := s.getFileSem(fsID)
+	if err := validateHTTPURL(dlink); err != nil {
+		return nil, err
+	}
+	fileRef := s.getFileSem(fsID)
+	fileSem := fileRef.sem
+	defer s.releaseFileSem(fileRef)
+
 	// 仅作为监控/日志的本地唯一 ID；真正的幂等由 uploadid+partseq / Range 语义保证。
 	requestID := fmt.Sprintf("fetch-%d", s.reqCounter.Add(1))
 	s.RegisterFetch(requestID, fsID, off, length)
@@ -203,29 +256,36 @@ func (s *Scheduler) FetchRange(ctx context.Context, fsID int64, dlink string, of
 
 	var lastErr error
 	for attempt := 0; attempt <= 3; attempt++ {
+		// 调度器关闭后不再重试，返回明确错误（OCR-47）。
+		if s.IsShutdown() {
+			return nil, ErrShuttingDown
+		}
 		if attempt > 0 {
 			backoff := time.Duration(300*attempt)*time.Millisecond +
 				time.Duration(time.Now().UnixNano()%int64(150*time.Millisecond))
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
+			case <-s.shutdownCtx.Done():
+				return nil, ErrShuttingDown
 			case <-time.After(backoff):
 			}
 		}
 
-		// 获取信号量：先全局后单文件；用 defer 保证成功、失败、panic 都释放。
+		// 获取信号量：先 per-file 后全局（B-13）。若先占全局，单文件内排队的请求会
+		// 长期占用全局槽位，导致其他文件被队头阻塞。释放顺序与获取相反。
 		var data []byte
 		err := func() error {
-			if err := acquireSem(ctx, s.globalSem); err != nil {
+			if err := s.acquireSem(ctx, fileSem); err != nil {
 				return err
 			}
-			if err := acquireSem(ctx, fileSem); err != nil {
-				<-s.globalSem
+			if err := s.acquireSem(ctx, s.globalSem); err != nil {
+				<-fileSem
 				return err
 			}
 			defer func() {
-				<-fileSem
 				<-s.globalSem
+				<-fileSem
 			}()
 			var err error
 			data, err = s.doFetch(ctx, dlink, off, length, requestID)
@@ -234,9 +294,16 @@ func (s *Scheduler) FetchRange(ctx context.Context, fsID int64, dlink string, of
 
 		if err != nil {
 			lastErr = err
-			// 403/416 不重试（由上层第一现场刷新 dlink）。
-			if errors.Is(err, ErrCDNForbidden) || errors.Is(err, ErrRangeNotSatisfiable) {
+			// 403/416 不重试（由上层第一现场刷新 dlink）；协议/参数错误重试也不会成功。
+			if errors.Is(err, ErrCDNForbidden) ||
+				errors.Is(err, ErrRangeNotSatisfiable) ||
+				errors.Is(err, ErrInvalidURL) ||
+				errors.Is(err, ErrContentRangeMismatch) ||
+				errors.Is(err, ErrResponseTooLarge) {
 				return nil, err
+			}
+			if s.IsShutdown() {
+				return nil, ErrShuttingDown
 			}
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -246,6 +313,18 @@ func (s *Scheduler) FetchRange(ctx context.Context, fsID int64, dlink string, of
 		return data, nil
 	}
 	return nil, lastErr
+}
+
+// acquireSem 带 ctx/shutdown 取消获取信号量；失败时保证没有占用任何槽位。
+func (s *Scheduler) acquireSem(ctx context.Context, sem chan struct{}) error {
+	select {
+	case sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.shutdownCtx.Done():
+		return ErrShuttingDown
+	}
 }
 
 func (s *Scheduler) doFetch(ctx context.Context, dlink string, off, length int64, requestID string) ([]byte, error) {
@@ -278,13 +357,19 @@ func (s *Scheduler) doFetchCurl(ctx context.Context, dlink string, off, end, len
 
 	// 第一步：从 PCS 获取 CDN URL（带 BDUSS cookie 认证）。
 	// -D - 输出响应头（供解析 Location），-w 输出最终 HTTP 状态码（供语义化错误映射）。
+	// Cookie 等敏感 header 通过 `--config -` 从 stdin 传入，避免出现在 ps 可见的 argv（B-03）。
 	getArgs := []string{"-sS", "--max-time", "10", "-o", "/dev/null", "-D", "-", "-w", "\nHTTP_CODE %{http_code}"}
-	for k, v := range s.extraHeaders {
-		getArgs = append(getArgs, "-H", k+": "+v)
+	headerConfig := curlHeaderConfig(s.extraHeaders)
+	if headerConfig != "" {
+		getArgs = append(getArgs, "--config", "-")
 	}
-	getArgs = append(getArgs, dlink)
+	// `--` 终止选项解析，避免以 '-' 开头的 URL 被 curl 当成参数（B-26）。
+	getArgs = append(getArgs, "--", dlink)
 
 	cmd := exec.CommandContext(mergedCtx, "curl", getArgs...)
+	if headerConfig != "" {
+		cmd.Stdin = strings.NewReader(headerConfig)
+	}
 	s.trackCmd(cmd)
 	out, err := cmd.Output()
 	s.untrackCmd(cmd)
@@ -327,21 +412,36 @@ func (s *Scheduler) doFetchCurl(ctx context.Context, dlink string, off, end, len
 	if cdnURL == "" {
 		return nil, fmt.Errorf("no Location header in PCS response (http %s)", statusCode)
 	}
+	// CDN URL 来自远端响应头，必须限制协议并拒绝以 '-' 开头的值（B-26）。
+	if err := validateHTTPURL(cdnURL); err != nil {
+		return nil, err
+	}
 
 	// 第二步：从 CDN 下载数据。CDN 防盗链要求 User-Agent=pan.baidu.com（缺则 403/31326）且必须 Connection: close
 	// （keep-alive 连接会被 CDN 拒绝），--http1.1 确保 HTTPS 上 Connection: close 生效。
+	// 响应头写入 0600 临时文件（-D <file>），body 保持纯净，便于校验 206 的 Content-Range（B-27）。
 	rangeHeader := fmt.Sprintf("bytes=%d-%d", off, end)
 	curlTimeoutSec := int(s.curlTimeout.Seconds())
 	if curlTimeoutSec < 10 {
 		curlTimeoutSec = 10
 	}
+	hdrFile, hdrErr := os.CreateTemp("", "bdfs-curl-hdr-*")
+	if hdrErr != nil {
+		return nil, fmt.Errorf("create curl header temp file: %w", hdrErr)
+	}
+	hdrPath := hdrFile.Name()
+	_ = hdrFile.Close()
+	defer os.Remove(hdrPath)
+
 	cmd2 := exec.CommandContext(mergedCtx, "curl", "-sS", "-f", "--max-time", fmt.Sprintf("%d", curlTimeoutSec),
 		"--http1.1",
 		"-H", "Connection: close",
 		"-H", "User-Agent: pan.baidu.com",
 		"-H", "Range: "+rangeHeader,
+		"-D", hdrPath,
 		"-o", "-",
 		"-w", "\nBDFS_META %{http_code} %{size_download}",
+		"--",
 		cdnURL,
 	)
 	s.trackCmd(cmd2)
@@ -366,6 +466,9 @@ func (s *Scheduler) doFetchCurl(ctx context.Context, dlink string, off, end, len
 		}
 	}
 	s.untrackCmd(cmd2)
+
+	// 读取独立文件中的响应头（不影响 body）。
+	headerBytes, _ := os.ReadFile(hdrPath)
 
 	// curl -w 在 body 末尾追加一行元数据；先剥离再判断 HTTP 状态与长度。
 	raw := stdout.Bytes()
@@ -397,18 +500,32 @@ func (s *Scheduler) doFetchCurl(ctx context.Context, dlink string, off, end, len
 	}
 	switch status {
 	case "206":
-		// 正常区间响应
+		// 正常区间响应：校验 Content-Range 起止，防止 CDN 误缓存导致读错区间（B-27）。
+		if err := validateContentRange(headerBytes, off, end); err != nil {
+			return nil, err
+		}
 	case "200":
-		// 部分 CDN/测试服务器忽略 Range，返回整个对象；按请求区间切片。
+		// 部分 CDN/测试服务器忽略 Range，返回整个对象；按请求区间精确 copy，
+		// 避免返回的切片持有整个响应体 backing array（B-11）。
 		// 非零 offset 时，body 长度必须覆盖 off+length；若只返回 length 字节，
 		// 那是文件开头而非请求区间，绝不能当成功返回（会读错数据）。
+		maxBody := s.maxHTTP200Body
+		if maxBody <= 0 {
+			maxBody = defaultMaxHTTP200Body
+		}
+		if int64(len(data)) > maxBody {
+			return nil, fmt.Errorf("%w: %d bytes exceeds limit %d", ErrResponseTooLarge, len(data), maxBody)
+		}
 		if off > 0 {
 			if int64(len(data)) < off+length {
 				return nil, ErrShortRead
 			}
-			data = data[off : off+length]
-		} else if int64(len(data)) > length {
-			data = data[:length]
+			data = append([]byte(nil), data[off:off+length]...)
+		} else {
+			if int64(len(data)) < length {
+				return nil, ErrShortRead
+			}
+			data = append([]byte(nil), data[:length]...)
 		}
 	default:
 		return nil, fmt.Errorf("curl CDN unexpected HTTP status %q for range %s", status, rangeHeader)
@@ -417,6 +534,157 @@ func (s *Scheduler) doFetchCurl(ctx context.Context, dlink string, off, end, len
 		return nil, ErrShortRead
 	}
 	return data, nil
+}
+
+// curlHeaderConfig 生成 curl --config 配置，用 header = "..." 的形式注入请求头。
+// 配置通过 stdin 交给 curl，凭据不会出现在 argv/ps 中（B-03）。
+func curlHeaderConfig(headers map[string]string) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		v := strings.ReplaceAll(headers[k], "\r", "")
+		v = strings.ReplaceAll(v, "\n", "")
+		b.WriteString("header = ")
+		b.WriteString(curlQuote(k + ": " + v))
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// curlQuote 按 curl 配置文件的双引号转义规则引用字符串。
+func curlQuote(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\', '"':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case '\n':
+			b.WriteString("\\n")
+		case '\r':
+			b.WriteString("\\r")
+		case '\t':
+			b.WriteString("\\t")
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// validateHTTPURL 拒绝以 '-' 开头的 URL，仅允许 http/https 且必须有 host。
+func validateHTTPURL(raw string) error {
+	if raw == "" {
+		return fmt.Errorf("%w: empty URL", ErrInvalidURL)
+	}
+	if strings.HasPrefix(raw, "-") {
+		return fmt.Errorf("%w: URL must not start with '-': %q", ErrInvalidURL, raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidURL, err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return fmt.Errorf("%w: scheme %q is not allowed (only http/https)", ErrInvalidURL, u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("%w: missing host in %q", ErrInvalidURL, raw)
+	}
+	return nil
+}
+
+// contentRangeValue 从原始响应头中提取最后一个 Content-Range 值（兼容代理产生的多个 header block）。
+func contentRangeValue(headers []byte) (string, bool) {
+	var value string
+	found := false
+	for _, line := range strings.Split(string(headers), "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		idx := strings.IndexByte(line, ':')
+		if idx < 0 {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(line[:idx]), "Content-Range") {
+			value = strings.TrimSpace(line[idx+1:])
+			found = true
+		}
+	}
+	return value, found
+}
+
+// validateContentRange 校验 206 响应的 Content-Range 是否与请求区间一致。
+func validateContentRange(headers []byte, off, end int64) error {
+	value, ok := contentRangeValue(headers)
+	if !ok {
+		return fmt.Errorf("%w: missing Content-Range header for bytes=%d-%d", ErrContentRangeMismatch, off, end)
+	}
+	start, gotEnd, total, hasTotal, err := parseContentRange(value)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrContentRangeMismatch, err)
+	}
+	if start != off || gotEnd != end {
+		return fmt.Errorf("%w: got bytes %d-%d, want bytes %d-%d", ErrContentRangeMismatch, start, gotEnd, off, end)
+	}
+	if hasTotal && total <= end {
+		return fmt.Errorf("%w: total %d does not cover end %d", ErrContentRangeMismatch, total, end)
+	}
+	return nil
+}
+
+// parseContentRange 解析 "bytes start-end/total"（total 可为 "*"）。
+func parseContentRange(v string) (start, end, total int64, hasTotal bool, err error) {
+	v = strings.TrimSpace(v)
+	const prefix = "bytes "
+	if len(v) < len(prefix) || !strings.EqualFold(v[:len(prefix)], prefix) {
+		err = fmt.Errorf("malformed Content-Range %q", v)
+		return
+	}
+	rest := strings.TrimSpace(v[len(prefix):])
+	slash := strings.LastIndex(rest, "/")
+	if slash < 0 {
+		err = fmt.Errorf("malformed Content-Range %q", v)
+		return
+	}
+	rangePart := strings.TrimSpace(rest[:slash])
+	totalPart := strings.TrimSpace(rest[slash+1:])
+	dash := strings.Index(rangePart, "-")
+	if dash <= 0 || dash == len(rangePart)-1 {
+		err = fmt.Errorf("malformed Content-Range %q", v)
+		return
+	}
+	start, err = strconv.ParseInt(strings.TrimSpace(rangePart[:dash]), 10, 64)
+	if err != nil {
+		err = fmt.Errorf("malformed Content-Range %q: %v", v, err)
+		return
+	}
+	end, err = strconv.ParseInt(strings.TrimSpace(rangePart[dash+1:]), 10, 64)
+	if err != nil {
+		err = fmt.Errorf("malformed Content-Range %q: %v", v, err)
+		return
+	}
+	if end < start {
+		err = fmt.Errorf("malformed Content-Range %q: end before start", v)
+		return
+	}
+	if totalPart != "*" {
+		total, err = strconv.ParseInt(totalPart, 10, 64)
+		if err != nil {
+			err = fmt.Errorf("malformed Content-Range %q: %v", v, err)
+			return
+		}
+		hasTotal = true
+	}
+	return
 }
 
 // trackCmd 注册活跃 curl 进程（Shutdown 时可强杀）
@@ -434,16 +702,6 @@ func (s *Scheduler) untrackCmd(cmd *exec.Cmd) {
 }
 
 // minInt 返回两个整数中较小的一个。
-// acquireSem 带 ctx 取消获取信号量；失败时保证没有占用任何槽位。
-func acquireSem(ctx context.Context, sem chan struct{}) error {
-	select {
-	case sem <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
 func minInt(a, b int) int {
 	if a < b {
 		return a

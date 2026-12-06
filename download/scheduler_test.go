@@ -3,6 +3,7 @@ package download
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,24 @@ import (
 	"testing"
 	"time"
 )
+
+// requestedRange 解析 curl 发出的 "bytes=off-end" Range 头。
+func requestedRange(r *http.Request) (off, end int64, ok bool) {
+	rh := r.Header.Get("Range")
+	if !strings.HasPrefix(rh, "bytes=") {
+		return 0, 0, false
+	}
+	parts := strings.SplitN(rh[len("bytes="):], "-", 2)
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	o, err1 := strconv.ParseInt(parts[0], 10, 64)
+	e, err2 := strconv.ParseInt(parts[1], 10, 64)
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return o, e, true
+}
 
 // redirectTestServer 模拟 PCS→CDN 两步下载流程：
 //   - 第一阶段（PCS）：按 mode 返回 302 redirect、403 或 416。
@@ -28,6 +47,9 @@ func redirectTestServer(t *testing.T, mode string, body []byte, cdnLen int) (*ht
 			n := len(bodyCopy)
 			if cdnLen >= 0 && cdnLen < n {
 				n = cdnLen
+			}
+			if off, end, ok := requestedRange(r); ok {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", off, end, end+1))
 			}
 			w.Header().Set("Content-Length", strconv.Itoa(n))
 			w.WriteHeader(http.StatusPartialContent) // 206
@@ -118,6 +140,7 @@ func TestFetchRange_AllRetriesFail(t *testing.T) {
 func TestFetchRange_GlobalSem(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(50 * time.Millisecond)
+		w.Header().Set("Content-Range", "bytes 0-4/5")
 		w.WriteHeader(206)
 		w.Write([]byte("hello"))
 	}))
@@ -163,9 +186,11 @@ var _ io.Reader
 func TestCleanupFileSems_RemovesIdle(t *testing.T) {
 	s := NewScheduler(5, 120*time.Second, 60*time.Second)
 
-	// 模拟几个空闲信号量（channel 为空 = 无等待者）
-	s.fileSems.Store(int64(1), make(chan struct{}, 1))
-	s.fileSems.Store(int64(2), make(chan struct{}, 1))
+	// 模拟几个空闲信号量（refs=0 且 channel 为空 = 无使用者/无等待者）
+	for _, fsID := range []int64{1, 2} {
+		ref := s.getFileSem(fsID)
+		s.releaseFileSem(ref)
+	}
 
 	s.CleanupFileSems()
 
@@ -182,9 +207,9 @@ func TestCleanupFileSems_KeepsBusy(t *testing.T) {
 	s := NewScheduler(5, 120*time.Second, 60*time.Second)
 
 	// 创建一个忙碌的信号量（channel 中有一个令牌 = 有人在用）
-	sem := make(chan struct{}, 1)
-	sem <- struct{}{} // 占用一个令牌
-	s.fileSems.Store(int64(1), sem)
+	ref := s.getFileSem(1)
+	s.releaseFileSem(ref)
+	ref.sem <- struct{}{} // 占用一个令牌
 
 	s.CleanupFileSems()
 

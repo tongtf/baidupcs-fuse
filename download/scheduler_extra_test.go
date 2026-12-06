@@ -3,6 +3,7 @@ package download
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -19,6 +20,11 @@ func newRangeServer(t *testing.T, cdnStatus int, body string, seenCookie *atomic
 	var baseURL atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/cdn") {
+			if cdnStatus == http.StatusPartialContent {
+				if off, end, ok := requestedRange(r); ok {
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", off, end, len(body)))
+				}
+			}
 			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 			w.WriteHeader(cdnStatus)
 			_, _ = w.Write([]byte(body))
@@ -152,15 +158,18 @@ func TestScheduler_ExtraHeadersSent(t *testing.T) {
 func TestScheduler_PerFileCapAndMaxSems(t *testing.T) {
 	s := NewScheduler(3, time.Second, time.Second)
 	s.SetPerFileCap(4)
-	sem := s.getFileSem(42)
-	if cap(sem) != 4 {
-		t.Fatalf("per-file cap = %d, want 4", cap(sem))
+	ref := s.getFileSem(42)
+	if cap(ref.sem) != 4 {
+		t.Fatalf("per-file cap = %d, want 4", cap(ref.sem))
 	}
+	s.releaseFileSem(ref)
 	// 非法值应被忽略（保持 4），避免配置错误把并发降到 0 或负值。
 	s.SetPerFileCap(0)
-	if cap(s.getFileSem(42)) != 4 {
-		t.Fatalf("cap changed by invalid value: %d", cap(s.getFileSem(42)))
+	ref = s.getFileSem(42)
+	if cap(ref.sem) != 4 {
+		t.Fatalf("cap changed by invalid value: %d", cap(ref.sem))
 	}
+	s.releaseFileSem(ref)
 	s.SetMaxFileSems(8)
 	if s.maxFileSems != 8 {
 		t.Fatalf("maxFileSems = %d, want 8", s.maxFileSems)

@@ -76,6 +76,7 @@ func newMockCDNServer(capBytesPerSec float64) (*httptest.Server, *tokenBucket) {
 			http.Error(w, "bad range", http.StatusRequestedRangeNotSatisfiable)
 			return
 		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", off, off+length-1, len(data)))
 		if bkt.rate <= 0 { // 不限速
 			w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 			w.WriteHeader(http.StatusPartialContent)
