@@ -8,6 +8,20 @@ blocks/
 # Local credentials (never commit)
 *.creds
 creds.txt
+# Credential env files written by scripts / installers
+.bdfs.env
+*.env
+.bdfs.bduss
+
+# Test/coverage artifacts
+coverage.out
+coverage.log
+coverage.json
+coverage.pkg
+/packages.txt
+*.test
+/parallelprobe
+/cmd/parallelprobe/parallelprobe
 
 # OS / editor cruft
 .DS_Store

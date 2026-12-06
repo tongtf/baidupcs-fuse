@@ -14,13 +14,12 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  GO_VERSION: '1.23'
-
 jobs:
   build-and-test:
     name: Build & Test (${{ matrix.os }}, Go ${{ matrix.go }})
     runs-on: ${{ matrix.os }}
+    # 单 job 兜底超时，防止挂起占用 runner
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -31,26 +30,34 @@ jobs:
             go: 'stable'
 
     steps:
+      # Action 固定到完整 commit SHA（2026-12-07 通过 GitHub API 解析 v4/v5 tag 得到），
+      # 避免 tag 被移动导致供应链风险；升级时同步更新注释。
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (releases-v4 backport, 2026-07-16)
+        timeout-minutes: 5
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        timeout-minutes: 10
         with:
           go-version: ${{ matrix.go }}
 
       - name: Cache modules
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        timeout-minutes: 5
         with:
+          # Linux 用 ~/.cache/go-build，macOS 用 ~/Library/Caches/go-build
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
+            ~/Library/Caches/go-build
           key: ${{ runner.os }}-go-${{ matrix.go }}-${{ hashFiles('**/go.sum') }}
           restore-keys: |
             ${{ runner.os }}-go-${{ matrix.go }}-
 
       - name: Download dependencies
         run: go mod download
+        timeout-minutes: 15
 
       - name: Format check
         run: |
@@ -58,47 +65,81 @@ jobs:
           if [ -n "$unformatted" ]; then
             echo "以下文件未 gofmt："; echo "$unformatted"; exit 1
           fi
+        timeout-minutes: 5
 
-      - name: Build
+      - name: Build & vet
         # 模块根即仓库根(go.mod 位于仓库根，扁平化发布树)
         run: |
           go build ./...
           go vet ./...
+        timeout-minutes: 10
 
-      - name: Unit tests (race)
-        # 全包覆盖（含 adapter mock）；仅需内存/逻辑覆盖,不依赖真实账号;集成/e2e 需人工运行
-        run: go test ./... -count=1 -race
-
-      - name: Coverage gate (every package >= 80%)
-        # 每个 Go 包语句覆盖率必须 >=80%；不设总量豁免，避免低覆盖包被平均值掩盖。
-        # 失败时输出 ::error 注解，便于在 Checks/API 中直接定位包与测试。
+      - name: Test with race + coverage gate (every package >= 80%)
+        # 只跑一次 -race -cover，避免重复执行；用 -json 保留结构化结果。
+        # 覆盖率按包统计并和 `go list ./...` 逐个比对：
+        # 没有测试 / 没有覆盖率数据的包会直接失败，不能借总量或平均值绕过门禁。
         run: |
           set -uo pipefail
           test_status=0
-          go test ./... -count=1 -coverprofile=coverage.out | tee coverage.log || test_status=$?
+          go test ./... -count=1 -race -covermode=atomic \
+            -coverprofile=coverage.out -timeout 10m \
+            -json > coverage.json 2> coverage.log || test_status=$?
 
           bad=0
-          awk '
-            /^ok/ {
-              pkg=$2; pct="";
-              for (i=1; i<=NF; i++) if ($i=="coverage:") pct=$(i+1);
-              gsub(/%/, "", pct);
-              if (pct == "" || pct+0 < 80) {
-                printf "::error title=Coverage gate::%s coverage=%s%% (<80%%)\n", pkg, pct;
-                bad=1;
-              }
+
+          if [ ! -s coverage.out ]; then
+            echo "::error title=Coverage gate::coverage.out 缺失（测试未执行或构建失败）"
+            bad=1
+          else
+            # 从 profile 直接按包汇总语句覆盖率（而非平均函数百分比）：
+            # 行格式: file.go:start,end numStmt count
+            awk 'NR > 1 {
+              file = $1
+              sub(/:[0-9].*$/, "", file)
+              pkg = file
+              sub(/\/[^\/]+$/, "", pkg)
+              total[pkg] += $2
+              if ($3 + 0 > 0) covered[pkg] += $2
             }
-            END { exit bad }
-          ' coverage.log || bad=1
+            END {
+              for (p in total)
+                printf "%s %.2f\n", p, (total[p] > 0 ? 100 * covered[p] / total[p] : 0)
+            }' coverage.out > coverage.pkg
+
+            go list ./... > packages.txt || {
+              echo "::error title=Coverage gate::go list ./... 失败"
+              bad=1
+            }
+
+            while IFS= read -r pkg; do
+              pct=$(awk -v p="$pkg" '$1 == p { print $2; exit }' coverage.pkg)
+              if [ -z "$pct" ]; then
+                echo "::error title=Coverage gate::$pkg 无覆盖率数据（缺少测试或测试未执行）"
+                bad=1
+              elif ! awk -v v="$pct" 'BEGIN { exit !(v + 0 >= 80) }'; then
+                echo "::error title=Coverage gate::$pkg coverage=${pct}% (<80%)"
+                bad=1
+              else
+                echo "$pkg coverage=${pct}%"
+              fi
+            done < packages.txt
+          fi
 
           if [ "$test_status" -ne 0 ]; then
             echo "::error title=go test failed::coverage run exit=$test_status"
-            grep -A 20 -E '^(FAIL|--- FAIL|panic:)|_test\.go:[0-9]+:' coverage.log | while IFS= read -r line; do
-              echo "::error title=Test failure::$line"
-            done
+            # 从 -json 输出里提取失败/输出事件，便于在 Checks 中直接定位。
+            grep -E '"Action":"(fail|output)"' coverage.json 2>/dev/null \
+              | grep -E 'FAIL|--- FAIL|panic:|_test\.go:[0-9]+:' \
+              | head -n 40 \
+              | while IFS= read -r line; do
+                  echo "::error title=Test failure::$line"
+                done
+            tail -n 100 coverage.log 2>/dev/null || true
             bad=1
           fi
+
           exit "$bad"
+        timeout-minutes: 25
 
       - name: Build binaries (linux / darwin, amd64 / arm64)
         # 验证交叉编译在主流平台均可产出可执行文件
@@ -109,3 +150,4 @@ jobs:
             GOOS=$os GOARCH=$arch go build -o /dev/null ./cmd/bdfs/ || exit 1
             echo "OK: $osarch"
           done
+        timeout-minutes: 15

@@ -24,10 +24,10 @@
 凭据优先级(高→低):
 
 1. 命令行参数 `-bduss` / `-stoken`
-2. `-env-file <文件>`(每行形如 `BDUSS="..."`、`STOKEN="..."`)
+2. `-env-file <文件>`(每行形如 `BDUSS=...`、`STOKEN=...`;只认 `KEY=VALUE`,**不要加引号**,引号会被当作值的一部分)
 3. 环境变量 `$BDFS_BDUSS` / `$BDFS_STOKEN`
 
-> 建议自启场景用 `-env-file` 或环境变量,**避免凭据出现在命令行**(否则会被 `ps`/历史命令看到)。仓库提供 [`scripts/install-macos.sh`](scripts/install-macos.sh) 与 systemd/launchd 模板。
+> 建议自启场景用 `-env-file` 或环境变量,**避免凭据出现在命令行**(否则会被 `ps`/历史命令看到)。env 文件应 `chmod 600`。仓库提供 [`scripts/install-macos.sh`](scripts/install-macos.sh) 与 systemd/launchd 模板。
 
 ---
 
@@ -37,10 +37,13 @@
 bdfs mount -mount <挂载点> -bduss '<BDUSS>' [-stoken '<STOKEN>'] [选项...]
 ```
 
+> **挂载点必须已存在**:`bdfs` 不会自动创建目录。Linux 可 `sudo mkdir -p /mnt/pan && sudo chown "$USER" /mnt/pan`;
+> macOS 安装脚本会自动创建并 chown 到当前用户。
+
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `-mount` | **必填** | 本地挂载点路径(不存在会自动创建) |
-| `-bduss` | 必填 | BDUSS cookie |
+| `-mount` | **必填** | 本地挂载点路径(**必须已存在**;安装脚本会创建) |
+| `-bduss` | 必填* | BDUSS cookie(*也可用 `-env-file`/`-bduss-file`/`$BDFS_BDUSS`) |
 | `-stoken` | - | STOKEN;缺省时走 pan-api 兼容模式 |
 | `-remote` | `/` | 映射的云端根路径 |
 | `--enable-write` | false | 启用上传(写)路径,本地暂存、关闭即提交 |
@@ -121,11 +124,21 @@ bdfs recover [-bduss 'xxx'] [-stoken 'yyy'] [-env-file <f>] [-use-core-pcs] [-ca
 
 | 参数 | 说明 |
 |---|---|
-| `-bduss` | BDUSS(必填) |
+| `-bduss` | BDUSS(必填*;也可用 `-env-file`/`-bduss-file`/`$BDFS_BDUSS`) |
 | `-stoken` | STOKEN(可选) |
 | `-env-file` | 凭据文件路径(读取 BDUSS/STOKEN) |
 | `-use-core-pcs` | 使用 Core PCS API |
 | `-cache-dir` | 缓存目录 |
+
+示例:
+
+```bash
+# 凭据放在 0600 的 env 文件里（KEY=VALUE，不要加引号）
+bdfs recover -env-file ~/.bdfs.env -cache-dir ~/.cache/baidupcs-fuse
+
+# 也可用环境变量（不会出现在 argv）
+BDFS_BDUSS='xxx' bdfs recover
+```
 
 ---
 
@@ -151,7 +164,7 @@ bdfs refresh [-path <云端路径>] [-cache-dir <dir>]
 
 > 完整列表见上方 `mount` 章节;此处按类别速览。
 
-**凭据**: `-bduss`(必填)、`-bduss-file`、`-stoken`、`-env-file`、`-use-core-pcs`、`-account-key`
+**凭据**: `-bduss`(必填*)、`-bduss-file`、`-stoken`、`-env-file`、`-use-core-pcs`、`-account-key`
 **挂载**: `-mount`(必填)、`-remote`、`--enable-write`、`-allow-other`
 **并发/性能**: `--max-parallel`、`--max-upload-parallel`、`-per-file-sem`、`-read-block-size`
 **缓存**: `-block-cache-size`、`-disk-cache-size`、`-cache-dir`、`-dlink-ttl`、`-metadata-ttl`、`-dir-ttl`、`-dir-refresh-interval`
@@ -184,8 +197,8 @@ bdfs mount -mount /mnt/bd -bduss 'xxx' -remote '/我的文档'
 
 ## 开机自启
 
-- Linux:见 [`systemd/bdfs.service`](systemd/bdfs.service) + [`scripts/install-macos.sh`](scripts/install-macos.sh)。
-- macOS:见 [`INSTALL-macos.md`](INSTALL-macos.md) 与 [`launchd/com.baidupcs-fuse.plist`](launchd/com.baidupcs-fuse.plist)。
+- Linux:见 [`systemd/bdfs.service`](systemd/bdfs.service);凭据放在 `/etc/bdfs.env`(0600),服务通过 `-env-file` 读取。
+- macOS:见 [`INSTALL-macos.md`](INSTALL-macos.md) 与 [`launchd/com.baidupcs-fuse.plist`](launchd/com.baidupcs-fuse.plist)(或直接运行 `scripts/install-macos.sh`)。
 
 自启强烈建议使用 `-env-file` 存放凭据,**不要内嵌 BDUSS/STOKEN**。
 
@@ -209,7 +222,7 @@ A:`fusermount -u <挂载点>`(Linux)或 `umount <挂载点>`(macOS);勿用 `pkil
 
 ## 安全须知
 
-- **勿提交凭据**:`BDUSS`/`STOKEN` 是登录凭证,仓库已忽略 `*.creds`、`creds.txt`;优先用 `-bduss-file`/`-env-file`,避免出现在 shell history 与 `ps`。
+- **勿提交凭据**:`BDUSS`/`STOKEN` 是登录凭证,仓库已忽略 `.bdfs.env`、`*.env`、`*.creds`、`creds.txt`;优先用 `-bduss-file`/`-env-file`,避免出现在 shell history 与 `ps`。env 文件请 `chmod 600`。
 - **权限位是展示性的**:本挂载未启用 `default_permissions`,返回的 0644/0755 不参与访问控制;实际权限取决于挂载点目录权限。使用 `-allow-other` 前请确认挂载点本身已限制到可信用户。
 - **限速风险**:高并发易触发百度网盘限流,非 VIP 建议 `--max-parallel 1`。
 - **上传域名**:上传走 `d.pcs.baidu.com`(superfile2),库内部已处理;空文件需特殊 block_list(库已处理)。

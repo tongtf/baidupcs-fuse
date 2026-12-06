@@ -127,6 +127,17 @@ func TestParseCreds(t *testing.T) {
 	if err != nil || b != "abc" || s != "tok" {
 		t.Fatalf("bduss=%q stoken=%q err=%v", b, s, err)
 	}
+
+	// 标准 env 文件格式（KEY=VALUE，可带 export/引号/注释）必须优先支持。
+	pEnv := filepath.Join(t.TempDir(), ".bdfs.env")
+	if err := os.WriteFile(pEnv, []byte("export BDUSS='env-bduss'\nSTOKEN=\"env-stoken\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b, s, err = parseCreds(pEnv)
+	if err != nil || b != "env-bduss" || s != "env-stoken" {
+		t.Fatalf("env bduss=%q stoken=%q err=%v", b, s, err)
+	}
+
 	if _, _, err := parseCreds(filepath.Join(t.TempDir(), "missing")); err == nil {
 		t.Fatal("missing creds should fail")
 	}
@@ -156,6 +167,18 @@ func TestEnsureDir(t *testing.T) {
 	}
 	if strings.Join(pc.mkdirs, ",") != "/a,/a/b,/a/b/c" {
 		t.Fatalf("mkdirs=%v", pc.mkdirs)
+	}
+
+	// 无前导斜杠/无斜杠的路径不能触发 LastIndex=-1 切片 panic。
+	pc = &fakePCS{}
+	if err := ensureDir(context.Background(), pc, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureDir(context.Background(), pc, "y/z/"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(pc.mkdirs, ",") != "x,y,y/z" {
+		t.Fatalf("relative mkdirs=%v", pc.mkdirs)
 	}
 
 	pc = &fakePCS{mkdirErr: os.ErrPermission}
@@ -229,8 +252,11 @@ func TestUploadFile_ErrorPaths(t *testing.T) {
 	}
 
 	pc = &fakePCS{rapidErr: mount.ErrNeedUpload}
-	if err := uploadFile(ctx, pc, local, "/d"); err == nil || !strings.Contains(err.Error(), "空 uploadid") {
-		t.Fatalf("empty id err=%v", err)
+	if err := uploadFile(ctx, pc, local, "/d"); err != nil {
+		t.Fatalf("empty uploadid 应视为秒传成功: %v", err)
+	}
+	if len(pc.sliceCall) != 0 || pc.createID != "" {
+		t.Fatalf("empty uploadid 不应继续分片: slices=%v create=%q", pc.sliceCall, pc.createID)
 	}
 
 	pc = &fakePCS{rapidErr: mount.ErrNeedUpload, precreateID: "u", sliceErr: os.ErrPermission}
@@ -272,7 +298,8 @@ func TestSlowUpload_MultiSliceOffsets(t *testing.T) {
 	}
 }
 
-// 目的：readFull 必须在 EOF/短读/已关闭文件时返回实际读取字节数，供分片上传使用。
+// 目的：readFull 必须在 EOF 返回 (n, nil)，在已关闭文件等真实错误上返回 error，
+// 避免上传把 I/O 错误当作正常文件结尾。
 func TestReadFull(t *testing.T) {
 	p := writeTempFile(t, "abc")
 	f, err := os.Open(p)
@@ -280,15 +307,15 @@ func TestReadFull(t *testing.T) {
 		t.Fatal(err)
 	}
 	buf := make([]byte, 8)
-	if n := readFull(f, buf); n != 3 || string(buf[:n]) != "abc" {
-		t.Fatalf("n=%d data=%q", n, buf[:n])
+	if n, err := readFull(f, buf); err != nil || n != 3 || string(buf[:n]) != "abc" {
+		t.Fatalf("n=%d data=%q err=%v", n, buf[:n], err)
 	}
-	if n := readFull(f, buf); n != 0 {
-		t.Fatalf("eof n=%d", n)
+	if n, err := readFull(f, buf); err != nil || n != 0 {
+		t.Fatalf("eof n=%d err=%v", n, err)
 	}
 	f.Close()
-	if n := readFull(f, buf); n != 0 {
-		t.Fatalf("closed n=%d", n)
+	if _, err := readFull(f, buf); err == nil {
+		t.Fatal("closed file must return read error, not silent EOF")
 	}
 }
 
@@ -351,6 +378,19 @@ func TestRunDiag(t *testing.T) {
 	}
 	if err := runDiag(context.Background(), &fakePCS{locateErr: os.ErrPermission}, "/f"); err == nil || !strings.Contains(err.Error(), "LocateDownload") {
 		t.Fatalf("locate err=%v", err)
+	}
+}
+
+// 目的：非法 dlink 不能 panic（此前 strings.Split(...)[2] 会越界），且日志只显示主机名。
+func TestDiag_InvalidDlinkNoPanic(t *testing.T) {
+	if err := diag(context.Background(), "://bad"); err != nil {
+		t.Fatal(err)
+	}
+	if got := dlinkHost("://bad"); got != "(invalid dlink)" {
+		t.Fatalf("dlinkHost(invalid)=%q", got)
+	}
+	if got := dlinkHost("https://cdn.example.com/file?x=1"); got != "cdn.example.com" {
+		t.Fatalf("dlinkHost(valid)=%q", got)
 	}
 }
 
@@ -484,6 +524,19 @@ func TestRun_DispatchAndErrors(t *testing.T) {
 		}
 		return deps, rec
 	}
+
+	t.Run("missing subcommand args", func(t *testing.T) {
+		deps, rec := makeDeps(map[string]string{"BDFS_ENV": creds})
+		if err := run([]string{"prog", "upload", "only-local"}, deps); err == nil || !strings.Contains(err.Error(), "用法") {
+			t.Fatalf("upload missing args err=%v", err)
+		}
+		if err := run([]string{"prog", "diag"}, deps); err == nil || !strings.Contains(err.Error(), "用法") {
+			t.Fatalf("diag missing args err=%v", err)
+		}
+		if len(rec.args) != 0 {
+			t.Fatalf("参数不足时不应分发: %+v", rec.args)
+		}
+	})
 
 	t.Run("upload with creds override", func(t *testing.T) {
 		deps, rec := makeDeps(nil)

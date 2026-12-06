@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,15 +34,30 @@ func parseCreds(path string) (bduss, stoken string, err error) {
 		return "", "", err
 	}
 	for _, line := range strings.Split(string(data), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		switch fields[0] {
+		var key, val string
+		if i := strings.IndexByte(line, '='); i >= 0 {
+			// 标准 env 文件格式：KEY=VALUE（也支持 export KEY=VALUE 的 VALUE 部分）。
+			key = strings.TrimSpace(line[:i])
+			key = strings.TrimPrefix(key, "export ")
+			val = strings.TrimSpace(line[i+1:])
+		} else {
+			// 兼容旧的空白分隔格式：BDUSS xxx。
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			key, val = fields[0], fields[1]
+		}
+		val = strings.Trim(val, `"'`)
+		switch strings.ToUpper(strings.TrimSpace(key)) {
 		case "BDUSS":
-			bduss = strings.Trim(fields[1], `"`)
-		case "stoken", "STOKEN":
-			stoken = strings.Trim(fields[1], `"`)
+			bduss = val
+		case "STOKEN":
+			stoken = val
 		}
 	}
 	if bduss == "" {
@@ -59,14 +75,19 @@ func ensureDir(ctx context.Context, pc adapter.PCSClient, path string) error {
 	if path == "" || path == "/" {
 		return nil
 	}
-	parent := path[:strings.LastIndex(strings.TrimRight(path, "/"), "/")]
-	if parent == "" || parent == "/" {
-		parent = "/"
+	trimmed := strings.TrimRight(path, "/")
+	if trimmed == "" {
+		return nil
+	}
+	parent := "/"
+	// 没有 "/" 时（如 "a"）LastIndex 为 -1，不能直接切片。
+	if i := strings.LastIndex(trimmed, "/"); i > 0 {
+		parent = trimmed[:i]
 	}
 	if err := ensureDir(ctx, pc, parent); err != nil {
 		return err
 	}
-	return pc.Mkdir(ctx, path)
+	return pc.Mkdir(ctx, trimmed)
 }
 
 // uploadFile 先秒传，命中则直接落盘；否则退化为分片上传。
@@ -96,7 +117,11 @@ func uploadFile(ctx context.Context, pc adapter.PCSClient, localPath, remoteDir 
 
 	// pass1: 整文件 content-md5 + 逐片 block-md5（秒传匹配键）
 	for {
-		n := readFull(f, buf)
+		n, rerr := readFull(f, buf)
+		if rerr != nil {
+			f.Close()
+			return fmt.Errorf("read local: %w", rerr)
+		}
 		if n == 0 {
 			break
 		}
@@ -149,13 +174,18 @@ func slowUpload(ctx context.Context, pc adapter.PCSClient, localPath, remotePath
 		return fmt.Errorf("precreate: %w", err)
 	}
 	if uploadID == "" {
-		return fmt.Errorf("precreate 返回空 uploadid（文件可能已存在或走秒传）")
+		// 空 uploadid 表示服务端认为文件已存在（秒传命中），不是错误。
+		fmt.Printf("秒传/文件已存在: %s（无需分片上传）\n", remotePath)
+		return nil
 	}
 
 	fmt.Printf("分片上传: %s (%.2f GB), %d 片\n", filepath.Base(remotePath), float64(size)/(1024*1024*1024), nSlices)
 	t0 := time.Now()
 	for seq := int64(0); seq < nSlices; seq++ {
-		n := readFull(f, buf)
+		n, rerr := readFull(f, buf)
+		if rerr != nil {
+			return fmt.Errorf("read local slice %d: %w", seq, rerr)
+		}
 		if n == 0 {
 			break
 		}
@@ -189,22 +219,35 @@ func isRapidNotFound(err error) bool {
 	return false
 }
 
-// readFull 读入 buf，返回实际字节数（EOF 或读到满）。
-func readFull(f *os.File, buf []byte) int {
+// readFull 读满 buf 或遇到 EOF；返回实际字节数。
+// 非 EOF 的读取错误必须向上返回，避免把磁盘/网络错误当作正常结尾而截断上传。
+func readFull(f *os.File, buf []byte) (int, error) {
 	total := 0
 	for total < len(buf) {
 		n, err := f.Read(buf[total:])
 		total += n
 		if err != nil {
-			break
+			if errors.Is(err, io.EOF) {
+				return total, nil
+			}
+			return total, err
 		}
 	}
-	return total
+	return total, nil
+}
+
+// dlinkHost 安全提取 dlink 主机名用于日志；非法 URL 不 panic、不打印完整链接。
+func dlinkHost(dlink string) string {
+	u, err := url.Parse(dlink)
+	if err != nil || u.Host == "" {
+		return "(invalid dlink)"
+	}
+	return u.Host
 }
 
 // diag 用几十 KB 小请求试不同头组合，找出当前 CDN 节点接受哪套。
 func diag(ctx context.Context, dlink string) error {
-	fmt.Printf("诊断 dlink 节点头部策略: %s\n", strings.Split(dlink, "/")[2])
+	fmt.Printf("诊断 dlink 节点头部策略: %s\n", dlinkHost(dlink))
 
 	apply := func(h http.Header) {
 		h.Set("User-Agent", "pan.baidu.com")
@@ -230,7 +273,11 @@ func diag(ctx context.Context, dlink string) error {
 		}},
 	}
 	for i, c := range cases {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, dlink, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlink, nil)
+		if err != nil {
+			fmt.Printf("[%2d] %-28s ERROR invalid dlink: %v\n", i, c.name, err)
+			continue
+		}
 		c.fn(req.Header)
 		req.Header.Set("Connection", "close")
 		req.Header.Set("Range", "bytes=0-65535") // 只拉 64KB，便宜
@@ -249,7 +296,16 @@ func diag(ctx context.Context, dlink string) error {
 	}
 
 	// 真·curl（复刻 scheduler step-1）：看 dlink 直打的 redirect/status/headers。
+	// 仅下载前 64KB 到临时文件，避免诊断时把整个文件拉下来。
 	fmt.Println("\n-- curl -v dlink（生产 step-1 同款）--")
+	bodyFile, err := os.CreateTemp("", "bdfs-probe-body-*.bin")
+	if err != nil {
+		return fmt.Errorf("create temp: %w", err)
+	}
+	bodyPath := bodyFile.Name()
+	bodyFile.Close()
+	defer os.Remove(bodyPath)
+
 	variants := []struct {
 		name    string
 		headers []string
@@ -259,18 +315,20 @@ func diag(ctx context.Context, dlink string) error {
 			"User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
 			"Referer: https://pan.baidu.com/",
 		}},
-		{"+Browser UA/Referer +BDUSS", []string{
-			"User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
-			"Referer: https://pan.baidu.com/",
-			"Cookie: BDUSS=ZiU35ReT...; STOKEN=***",
-		}},
 	}
 	for _, v := range variants {
-		args := []string{"-sSv", "--max-time", "15", "-o", "/tmp/dl_probe_body.bin", "-D", "-", "-w", "\nHTTP_CODE %{http_code}\n"}
+		args := []string{
+			"-sSv", "--max-time", "15",
+			"--range", "0-65535", // 只取 64KB
+			"--max-filesize", "1048576",
+			"-o", bodyPath, "-D", "-",
+			"-w", "\nHTTP_CODE %{http_code}\n",
+		}
 		for _, h := range v.headers {
 			args = append(args, "-H", h)
 		}
-		args = append(args, dlink)
+		// 防止 dlink 以 "-" 开头被当作 curl 选项
+		args = append(args, "--", dlink)
 		out, err := exec.Command("curl", args...).CombinedOutput()
 		fmt.Printf("\n== %s ==\n", v.name)
 		if err != nil {
@@ -283,7 +341,10 @@ func diag(ctx context.Context, dlink string) error {
 				fmt.Printf("  %s\n", strings.TrimSpace(line))
 			}
 		}
-		if b, err := os.ReadFile("/tmp/dl_probe_body.bin"); err == nil && len(b) > 0 {
+		if b, err := os.ReadFile(bodyPath); err == nil && len(b) > 0 {
+			if len(b) > 512 {
+				b = b[:512]
+			}
 			fmt.Printf("  [body %d bytes] %q\n", len(b), string(b))
 		}
 	}
@@ -437,10 +498,36 @@ func run(args []string, deps probeDeps) error {
 			credsPath = filepath.Join(home, ".bdfs.env")
 		}
 	}
-	if len(args) > 1 && args[1] != "upload" && args[1] != "probe" && args[1] != "diag" {
-		credsPath = args[1]
-		args = args[1:]
+
+	// 先识别子命令/凭据路径覆盖并校验参数个数，避免 args[3] 越界 panic。
+	cmd := ""
+	if len(args) > 1 {
+		switch args[1] {
+		case "upload", "probe", "diag":
+			cmd = args[1]
+		default:
+			// 兼容旧用法: parallelprobe <凭据文件> <子命令> ...
+			credsPath = args[1]
+			args = args[1:]
+			if len(args) > 1 {
+				switch args[1] {
+				case "upload", "probe", "diag":
+					cmd = args[1]
+				}
+			}
+		}
 	}
+	switch cmd {
+	case "upload":
+		if len(args) < 4 {
+			return fmt.Errorf("用法: parallelprobe [凭据文件] upload <本地文件> <远端目录>")
+		}
+	case "diag":
+		if len(args) < 3 {
+			return fmt.Errorf("用法: parallelprobe [凭据文件] diag <远端路径>")
+		}
+	}
+
 	nConc := 4
 	if v := deps.getenv("PARALLEL_N"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
@@ -452,18 +539,19 @@ func run(args []string, deps probeDeps) error {
 	if err != nil {
 		return fmt.Errorf("解析凭据失败: %w", err)
 	}
-	log.Printf("已加载凭据: BDUSS=%s..., STOKEN=***...", bduss[:min(8, len(bduss))])
+	// 不打印 BDUSS/STOKEN 的前缀、长度或任何片段。
+	log.Printf("已加载凭据")
 
 	ctx := context.Background()
 	pc := deps.newClient(bduss, stoken)
 
-	if len(args) >= 3 && args[1] == "upload" {
+	switch cmd {
+	case "upload":
 		if err := deps.upload(ctx, pc, args[2], args[3]); err != nil {
 			return fmt.Errorf("上传失败: %w", err)
 		}
 		return nil
-	}
-	if len(args) >= 3 && args[1] == "diag" {
+	case "diag":
 		if err := deps.diag(ctx, pc, args[2]); err != nil {
 			return err
 		}
@@ -471,7 +559,7 @@ func run(args []string, deps probeDeps) error {
 	}
 
 	remotePath := "/bdfuse-test/clip_vision_h.safetensors"
-	if len(args) >= 3 && args[1] == "probe" {
+	if cmd == "probe" {
 		remotePath = args[2]
 	}
 	if err := deps.probe(ctx, pc, remotePath, nConc, bduss); err != nil {
@@ -496,11 +584,4 @@ func runDiag(ctx context.Context, pc adapter.PCSClient, remotePath string) error
 		return fmt.Errorf("诊断失败: %w", err)
 	}
 	return nil
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

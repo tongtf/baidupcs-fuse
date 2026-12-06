@@ -74,19 +74,41 @@ go build -o bdfs ./cmd/bdfs/
 
 见 [`INSTALL-macos.md`](INSTALL-macos.md)(安装 macFUSE + Go,编译与开机挂载)。
 
+### Linux 前置依赖
+
+```bash
+# Debian/Ubuntu
+sudo apt install fuse3 curl
+# Fedora/RHEL
+sudo dnf install fuse3 curl
+```
+
+`curl` 是下载路径的运行时依赖(必须可执行),`fuse3` 提供 FUSE 支持。
+
 ## 使用
 
 ```bash
 # 获取 BDUSS:浏览器登录 pan.baidu.com → F12 → Application → Cookies → BDUSS
+# 写入 0600 凭据文件（KEY=VALUE，不要加引号）
+cat > ~/.bdfs.env << 'EOF'
+BDUSS=YOUR_BDUSS
+STOKEN=YOUR_STOKEN
+EOF
+chmod 600 ~/.bdfs.env
+
+# 挂载点必须已存在（bdfs 不会自动创建）
+sudo mkdir -p /Volumes/bdpan && sudo chown "$(id -u):$(id -g)" /Volumes/bdpan
+
 ./bdfs mount \
   -mount /Volumes/bdpan \
-  -bduss 'YOUR_BDUSS' \
-  -stoken 'YOUR_STOKEN' \
+  -env-file ~/.bdfs.env \
   -remote / \
   --enable-write \
   --max-parallel 10 \
   --read-block-size 33554432
 ```
+
+> 凭据建议只放在 `~/.bdfs.env` 或单行 `-bduss-file` 中,不要用 `-bduss` 直接写在命令行(会进入 shell history 与 `ps`)。
 
 挂载后可直接操作:
 
@@ -107,8 +129,8 @@ cp remote-file ./local-copy
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `-mount` | (必填) | 挂载点 |
-| `-bduss` | (必填) | BDUSS cookie |
+| `-mount` | (必填) | 挂载点（必须已存在；安装脚本会创建） |
+| `-bduss` | (必填*) | BDUSS cookie（*也可用 `-env-file`/`-bduss-file`/环境变量） |
 | `-stoken` | - | STOKEN;缺省时走 pan-api 兼容模式 |
 | `-remote` | `/` | 映射的云端根路径 |
 | `--enable-write` | false | 启用上传(写)路径,**非 VIP 用户谨慎** |
@@ -151,7 +173,7 @@ go test ./... -count=1 -race
 
 ## 安全须知
 
-- **切勿提交凭据**:`BDUSS`/`STOKEN` 是你的百度网盘登录凭证。本仓库 `.gitignore` 已忽略 `*.creds`、`creds.txt` 等;也请勿把密钥写进代码或 commit。优先用 `-bduss-file` 或 `-env-file`，避免凭据出现在 shell history / `ps`。
+- **切勿提交凭据**:`BDUSS`/`STOKEN` 是你的百度网盘登录凭证。本仓库 `.gitignore` 已忽略 `.bdfs.env`、`*.env`、`*.creds`、`creds.txt` 等;也请勿把密钥写进代码或 commit。优先用 `-bduss-file` 或 `-env-file`，避免凭据出现在 shell history / `ps`。
 - **限速风险**:高并发下载易触发百度网盘限流,非 VIP 用户建议 `--max-parallel 1`。
 - 上传走 `superfile2`,大文件(>4GB)会自动放大分片、空文件需特殊 block_list 处理——详见 ADR-0004 与 design-v2。
 
@@ -161,5 +183,5 @@ go test ./... -count=1 -race
 
 ## 许可证
 
-本仓库采用 [Apache-2.0](LICENSE)。核心依赖 [BaiduPCS-Go](https://github.com/qjfoidnh/BaiduPCS-Go)
+本仓库采用 [Apache-2.0](LICENSE)。版权与归属声明见 [NOTICE](NOTICE)。核心依赖 [BaiduPCS-Go](https://github.com/qjfoidnh/BaiduPCS-Go)
 同为 Apache-2.0;其余第三方库归属与协议详见 [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md)。

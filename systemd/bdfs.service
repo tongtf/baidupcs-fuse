@@ -5,27 +5,32 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# 凭据只从 /etc/bdfs.env（KEY=VALUE，0600）读取，绝不放进 argv：
+#   sudo install -m 0600 /dev/null /etc/bdfs.env
+#   sudo sh -c 'umask 077; printf "BDUSS=%s\nSTOKEN=%s\n" "$BDUSS" "$STOKEN" > /etc/bdfs.env'
 ExecStartPre=/bin/mkdir -p /bdpan
-ExecStartPre=/bin/mkdir -p /tmp/baidupcs-cache
+ExecStartPre=/bin/mkdir -p /var/cache/baidupcs-fuse
+ExecStartPre=/bin/chmod 0700 /var/cache/baidupcs-fuse
 ExecStart=/usr/local/bin/bdfs mount \
   -mount /bdpan \
-  -bduss ${BDUSS} \
-  -stoken ${STOKEN} \
   -remote / \
-  -cache-dir /tmp/baidupcs-cache \
+  -cache-dir /var/cache/baidupcs-fuse \
+  -env-file /etc/bdfs.env \
   -enable-write \
-  -allow-other \
   -max-parallel 10 \
   -per-file-sem 3 \
   -read-block-size 33554432 \
   -upload-slice-size 8388608 \
   -block-cache-size 536870912 \
   -curl-timeout 60s \
-  -stoken-refresh 1h \
-  -env-file /etc/bdfs.env
-EnvironmentFile=/etc/bdfs.env
+  -stoken-refresh 1h
+# 多用户机器上默认不开放 -allow-other；确需时在 ExecStart 参数中追加 -allow-other
+# 并确认挂载点权限仅授予可信用户。
 Restart=on-failure
 RestartSec=5
+# 大于默认 -commit-timeout 30m，保证停止前有足够时间 drain 在途上传。
+TimeoutStopSec=2100
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
