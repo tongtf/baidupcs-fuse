@@ -2,6 +2,7 @@ package cache
 
 import (
 	"container/list"
+	"strings"
 	"sync"
 	"time"
 
@@ -246,13 +247,33 @@ func (c *MetadataCache) InvalidateParent(childPath string) {
 }
 
 // InvalidatePrefix 失效 path 及其整棵子树的 stat/dir/negative 缓存（目录 rename/delete 后）。
+// 尾斜杠会被忽略；path 为 "/"（或空串）时失效整棵树。
 func (c *MetadataCache) InvalidatePrefix(path string) {
+	if path == "" {
+		path = "/"
+	}
+	if len(path) > 1 {
+		path = strings.TrimRight(path, "/")
+		if path == "" {
+			path = "/"
+		}
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	base := c.key(path)
-	child := base + "/"
-	match := func(k string) bool {
-		return k == base || (len(k) > len(child) && k[:len(child)] == child)
+	var match func(string) bool
+	if path == "/" {
+		// 根路径：账户前缀下的所有 key 都要失效。
+		prefix := c.prefix + ":"
+		match = func(k string) bool {
+			return strings.HasPrefix(k, prefix)
+		}
+	} else {
+		base := c.key(path)
+		child := base + "/"
+		match = func(k string) bool {
+			return k == base || strings.HasPrefix(k, child)
+		}
 	}
 	for k, e := range c.entries {
 		if match(k) {

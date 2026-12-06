@@ -61,3 +61,26 @@ func TestStreak_AdvanceMultipleFiles(t *testing.T) {
 		t.Error("new file first read should be tracked")
 	}
 }
+
+// TestStreakAdvanceReadResetsOnNonSequential 两次相距很远的读只能让计数保持 1。
+func TestStreakAdvanceReadResetsOnNonSequential(t *testing.T) {
+	s := NewStreak()
+	s.AdvanceRead(1, 0, 4096)
+	if got := s.SequentialCount(); got != 1 {
+		t.Fatalf("首次读 count=%d, want 1", got)
+	}
+
+	// 第二次读偏移远超 lastEnd+256KB：必须重置而不是累加。
+	farOff := int64(4 * 1024 * 1024)
+	s.AdvanceRead(1, farOff, farOff+4096)
+	if got := s.SequentialCount(); got != 1 {
+		t.Fatalf("远距离读 count=%d, want 1", got)
+	}
+
+	// 紧接着的连续读应正常累加。
+	next := farOff + 4096
+	s.AdvanceRead(1, next, next+4096)
+	if got := s.SequentialCount(); got != 2 {
+		t.Fatalf("连续读 count=%d, want 2", got)
+	}
+}

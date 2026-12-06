@@ -12,6 +12,7 @@ type BlockKey struct {
 	Size      int64  // pinned size（open 时锁定）
 	MtimeSec  int64  // pinned mtime（版本指纹）
 	Offset    int64  // 块起始偏移 = index * blockSize
+	BlockSize int64  // 本次请求的读取块大小（区分不同 fetchSize 的块）
 	Epoch     uint64 // 写入代次：commit/truncate 后旧代次块不得被新 reader 命中
 }
 
@@ -32,6 +33,7 @@ type BlockCache struct {
 }
 
 // NewBlockCache 创建缓存。maxSize 默认 128MB，blockSize 默认 16MB。
+// maxSize=0 表示不限制；maxSize<0 表示禁用缓存（Put 不写入，Get/Has 总是 miss）。
 func NewBlockCache(accountKey string, maxSize, blockSize int64) *BlockCache {
 	return &BlockCache{
 		blocks:    list.New(),
@@ -55,6 +57,9 @@ func BlockKeyFromPath(accountKey string, fsid, size, mtime, offset int64) BlockK
 
 // Get 获取缓存块。返回不可变切片（只读，不复制），调用方不得修改。
 func (c *BlockCache) Get(k BlockKey) ([]byte, bool) {
+	if c.maxSize < 0 {
+		return nil, false // 缓存被禁用
+	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	e, ok := c.index[k]
@@ -66,6 +71,9 @@ func (c *BlockCache) Get(k BlockKey) ([]byte, bool) {
 
 // Has 判断块是否存在，避免预读路径复制/解引用数据。
 func (c *BlockCache) Has(k BlockKey) bool {
+	if c.maxSize < 0 {
+		return false // 缓存被禁用
+	}
 	c.mu.RLock()
 	_, ok := c.index[k]
 	c.mu.RUnlock()
@@ -74,6 +82,9 @@ func (c *BlockCache) Has(k BlockKey) bool {
 
 // Put 放入缓存块。超容量时 FIFO 淘汰最旧块。
 func (c *BlockCache) Put(k BlockKey, data []byte) {
+	if c.maxSize < 0 {
+		return // 缓存被禁用
+	}
 	if c.maxSize > 0 && int64(len(data)) > c.maxSize {
 		return // 单块超过总容量：缓存它只会立刻把其它块全部挤掉
 	}
@@ -90,8 +101,8 @@ func (c *BlockCache) Put(k BlockKey, data []byte) {
 		return
 	}
 
-	// 淘汰直到有空间
-	for c.totalSize+int64(len(data)) > c.maxSize && c.blocks.Len() > 0 {
+	// 淘汰直到有空间；maxSize=0 表示不限，不能触发淘汰。
+	for c.maxSize > 0 && c.totalSize+int64(len(data)) > c.maxSize && c.blocks.Len() > 0 {
 		front := c.blocks.Front()
 		c.blocks.Remove(front)
 		removed := front.Value.(*blockEntry)

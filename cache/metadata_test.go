@@ -104,3 +104,39 @@ func TestMetadataCache_Concurrent(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// TestInvalidatePrefixRoot InvalidatePrefix("/") 必须失效整棵树；尾斜杠应与无尾斜杠等价。
+func TestInvalidatePrefixRoot(t *testing.T) {
+	c := NewMetadataCache("acct", time.Minute, time.Minute, time.Minute)
+	c.Set("/a", &mount.RemoteEntry{FSID: 1})
+	c.Set("/a/b", &mount.RemoteEntry{FSID: 2})
+	c.SetDir("/a", []*mount.RemoteEntry{{FSID: 1}})
+	c.SetDir("/a/b", []*mount.RemoteEntry{{FSID: 2}})
+	c.SetNegative("/a/missing")
+
+	c.InvalidatePrefix("/")
+	if len(c.entries) != 0 || len(c.dirs) != 0 || len(c.negative) != 0 {
+		t.Fatalf("根路径未失效整棵树: entries=%d dirs=%d negative=%d",
+			len(c.entries), len(c.dirs), len(c.negative))
+	}
+
+	// 尾斜杠必须与无尾斜杠等价。
+	c.Set("/dir", &mount.RemoteEntry{FSID: 3})
+	c.Set("/dir/a", &mount.RemoteEntry{FSID: 4})
+	c.SetDir("/dir", []*mount.RemoteEntry{{FSID: 3}})
+	c.SetDir("/dir/sub", []*mount.RemoteEntry{{FSID: 4}})
+	c.SetNegative("/dir/missing")
+	c.InvalidatePrefix("/dir/")
+	if _, ok := c.Get("/dir"); ok {
+		t.Fatal("/dir 应被失效")
+	}
+	if _, ok := c.Get("/dir/a"); ok {
+		t.Fatal("/dir/a 应被失效")
+	}
+	if _, ok := c.GetDir("/dir/sub"); ok {
+		t.Fatal("/dir/sub 应被失效")
+	}
+	if c.GetNegative("/dir/missing") {
+		t.Fatal("负缓存应被失效")
+	}
+}

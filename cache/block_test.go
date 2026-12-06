@@ -87,3 +87,39 @@ func TestBlockCache_Concurrent(t *testing.T) {
 func NewMemoryOnlyBlockCache(maxSize, blockSize int64) *BlockCache {
 	return NewBlockCache("test", maxSize, blockSize)
 }
+
+// TestBlockCacheZeroMaxSize maxSize=0 表示不限容量，不得淘汰任何块。
+func TestBlockCacheZeroMaxSize(t *testing.T) {
+	c := NewMemoryOnlyBlockCache(0, 1024)
+	k1 := BlockKey{AccountID: "a", FSID: 1, Offset: 0}
+	k2 := BlockKey{AccountID: "a", FSID: 1, Offset: 1024}
+	c.Put(k1, []byte("hello"))
+	c.Put(k2, []byte("world"))
+
+	if _, ok := c.Get(k1); !ok {
+		t.Fatal("maxSize=0 时 k1 不应被淘汰")
+	}
+	if _, ok := c.Get(k2); !ok {
+		t.Fatal("maxSize=0 时 k2 应存在")
+	}
+	if c.totalSize != 10 {
+		t.Fatalf("totalSize=%d, want 10", c.totalSize)
+	}
+}
+
+// TestBlockCacheDisabledMaxSize maxSize<0 表示禁用缓存：Put 不写入，Get/Has 总是 miss。
+func TestBlockCacheDisabledMaxSize(t *testing.T) {
+	c := NewMemoryOnlyBlockCache(-1, 1024)
+	k := BlockKey{AccountID: "a", FSID: 1, Offset: 0}
+	c.Put(k, []byte("hello"))
+
+	if _, ok := c.Get(k); ok {
+		t.Fatal("禁用缓存时 Get 必须 miss")
+	}
+	if c.Has(k) {
+		t.Fatal("禁用缓存时 Has 必须为 false")
+	}
+	if c.totalSize != 0 {
+		t.Fatalf("totalSize=%d, want 0", c.totalSize)
+	}
+}

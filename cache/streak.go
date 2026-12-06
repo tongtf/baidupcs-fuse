@@ -54,6 +54,24 @@ func (s *Streak) Advance(ino uint64, end int64) {
 	s.lastEnd = end
 }
 
+// AdvanceRead 按本次读的起止位置推进 streak。
+// 与 IsSequential 使用相同的容忍窗口（off ∈ [lastEnd-64KB, lastEnd+256KB]）：
+// 非连续读（跨 inode 或偏移超出窗口）重置为 1，否则连续计数加一。
+func (s *Streak) AdvanceRead(ino uint64, off, end int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	sequential := s.count > 0 && ino == s.lastIno &&
+		off >= s.lastEnd-SEQ_BACKWARD && off <= s.lastEnd+SEQ_TOLERANCE
+	if sequential {
+		s.count++
+	} else {
+		s.count = 1
+	}
+	s.lastIno = ino
+	s.lastEnd = end
+}
+
 // SequentialCount 返回当前连续读计数（用于预读决策）。
 func (s *Streak) SequentialCount() int {
 	s.mu.Lock()
