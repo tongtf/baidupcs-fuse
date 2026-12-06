@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -64,13 +65,63 @@ func main() {
 }
 
 // updateEnvFile 更新 env 文件中的 STOKEN（原子写入：先写临时文件再 rename）。
+// 保留注释与其他变量，避免刷新 STOKEN 时破坏用户配置。
 func updateEnvFile(path, bduss, stoken string) error {
-	tmp := path + ".tmp"
-	content := fmt.Sprintf("BDUSS=%s\nSTOKEN=%s\n", bduss, stoken)
-	if err := os.WriteFile(tmp, []byte(content), 0600); err != nil {
+	var lines []string
+	if data, err := os.ReadFile(path); err == nil {
+		lines = strings.Split(string(data), "\n")
+	} else if !os.IsNotExist(err) {
 		return err
 	}
-	return os.Rename(tmp, path)
+	seenB, seenS := false, false
+	out := make([]string, 0, len(lines)+2)
+	for _, line := range lines {
+		kv := strings.SplitN(strings.TrimSpace(line), "=", 2)
+		if len(kv) == 2 {
+			switch strings.ToUpper(strings.TrimSpace(kv[0])) {
+			case "BDUSS":
+				out = append(out, "BDUSS="+bduss)
+				seenB = true
+				continue
+			case "STOKEN":
+				out = append(out, "STOKEN="+stoken)
+				seenS = true
+				continue
+			}
+		}
+		out = append(out, line)
+	}
+	if !seenB {
+		out = append(out, "BDUSS="+bduss)
+	}
+	if !seenS {
+		out = append(out, "STOKEN="+stoken)
+	}
+	content := strings.TrimRight(strings.Join(out, "\n"), "\n") + "\n"
+
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".bdfs-env-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.WriteString(content); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
 
 // loadCreds 从 KEY=VALUE 格式文件读取 BDUSS/STOKEN（与 updateEnvFile 写入格式一致）。
@@ -194,25 +245,26 @@ type mountSetup struct {
 // prepareMount 解析参数、准备凭据/缓存目录/客户端/写支持，但不执行真正的 FUSE 挂载。
 // 拆分后可在不挂载、不访问网络的前提下验证参数优先级、账户隔离与错误处理。
 func prepareMount(args []string, getenv func(string) string) (*mountSetup, error) {
+	def := config.DefaultOptions()
 	fs := flag.NewFlagSet("mount", flag.ExitOnError)
 	mountPoint := fs.String("mount", "", "本地挂载点路径（必填）")
-	remotePath := fs.String("remote", "/", "网盘远程路径")
-	enableWrite := fs.Bool("enable-write", false, "启用写支持（Phase 5）")
-	allowOther := fs.Bool("allow-other", false, "允许其他用户访问")
-	cacheDir := fs.String("cache-dir", defaultCacheDir(), "缓存目录（默认 ~/.cache/baidupcs-fuse）")
-	readBlockSize := fs.Int64("read-block-size", 32*1024*1024, "读缓存块大小（字节，默认 32MB）")
-	uploadSlice := fs.Int64("upload-slice-size", 8*1024*1024, "上传分片大小（字节，默认 8MB）")
-	metadataTTL := fs.Duration("metadata-ttl", 30*time.Second, "文件 stat 缓存 TTL")
-	dirTTL := fs.Duration("dir-ttl", 5*time.Minute, "目录列表缓存 TTL（默认 5min）")
-	dlinkTTL := fs.Duration("dlink-ttl", 30*time.Minute, "dlink 缓存 TTL")
-	maxParallel := fs.Int("max-parallel", 10, "全局最大并发下载数（默认 10）")
-	maxUploadParallel := fs.Int("max-upload-parallel", 2, "单文件上传分片并发数（默认 2，与下载限流解耦）")
-	perFileSem := fs.Int("per-file-sem", 1, "单文件最大并发下载块数（默认1=串行；>1=启用单文件并行，需配合全局 max-parallel）")
-	blockCacheSize := fs.Int64("block-cache-size", 512*1024*1024, "读缓存总容量（字节，默认 512MB）")
-	curlTimeout := fs.Duration("curl-timeout", 60*time.Second, "curl 单次下载超时（默认 60s）")
-	httpTimeout := fs.Duration("http-timeout", 120*time.Second, "HTTP 客户端超时（默认 120s）")
-	commitTimeout := fs.Duration("commit-timeout", 30*time.Minute, "关闭/fsync 时同步上传的最长等待（默认 30min，0=不限）")
-	asyncClose := fs.Bool("async-close", false, "Release 异步提交（默认 false：close 等待上传完成，失败返回 EIO）")
+	remotePath := fs.String("remote", def.RemotePath, "网盘远程路径")
+	enableWrite := fs.Bool("enable-write", def.EnableWrite, "启用写支持（Phase 5）")
+	allowOther := fs.Bool("allow-other", def.AllowOther, "允许其他用户访问")
+	cacheDir := fs.String("cache-dir", def.CacheDir, "缓存目录（默认 ~/.cache/baidupcs-fuse）")
+	readBlockSize := fs.Int64("read-block-size", def.ReadBlockSize, "读缓存块大小（字节，默认 32MB）")
+	uploadSlice := fs.Int64("upload-slice-size", def.UploadSliceSize, "上传分片大小（字节，默认 8MB）")
+	metadataTTL := fs.Duration("metadata-ttl", def.MetadataTTL, "文件 stat 缓存 TTL")
+	dirTTL := fs.Duration("dir-ttl", def.DirTTL, "目录列表缓存 TTL（默认 5min）")
+	dlinkTTL := fs.Duration("dlink-ttl", def.DlinkTTL, "dlink 缓存 TTL")
+	maxParallel := fs.Int("max-parallel", def.MaxParallel, "全局最大并发下载数（默认 10）")
+	maxUploadParallel := fs.Int("max-upload-parallel", def.MaxUploadParallel, "单文件上传分片并发数（默认 2，与下载限流解耦）")
+	perFileSem := fs.Int("per-file-sem", def.PerFileSem, "单文件最大并发下载块数（默认1=串行；>1=启用单文件并行，需配合全局 max-parallel）")
+	blockCacheSize := fs.Int64("block-cache-size", def.BlockCacheSize, "读缓存总容量（字节，默认 512MB）")
+	curlTimeout := fs.Duration("curl-timeout", def.CurlTimeout, "curl 单次下载超时（默认 60s）")
+	httpTimeout := fs.Duration("http-timeout", def.HttpTimeout, "HTTP 客户端超时（默认 120s）")
+	commitTimeout := fs.Duration("commit-timeout", def.CommitTimeout, "关闭/fsync 时同步上传的最长等待（默认 30min，0=不限）")
+	asyncClose := fs.Bool("async-close", def.AsyncClose, "Release 异步提交（默认 false：close 等待上传完成，失败返回 EIO）")
 	bduss := fs.String("bduss", "", "BDUSS cookie（必填，从百度网盘登录获取）")
 	stoken := fs.String("stoken", "", "STOKEN（可选，启用 PCS API 兼容模式）")
 	useCorePcs := fs.Bool("use-core-pcs", false, "使用 Core PCS API（需 -bduss + -stoken；默认走 pan-api）")
@@ -220,8 +272,8 @@ func prepareMount(args []string, getenv func(string) string) (*mountSetup, error
 	accountKey := fs.String("account-key", "", "账户标识（默认由 BDUSS 派生；用于隔离缓存）")
 	envFile := fs.String("env-file", "", "环境变量文件路径（刷新 STOKEN 时自动回写）")
 	bdussFile := fs.String("bduss-file", "", "从文件读取 BDUSS（单行，避免命令行泄露）")
-	dirRefreshInterval := fs.Duration("dir-refresh-interval", 24*time.Hour, "后台目录刷新间隔（0=禁用）")
-	diskCacheSize := fs.Int64("disk-cache-size", 10*1024*1024*1024, "磁盘缓存容量（字节，默认 10GB，0=不限）")
+	dirRefreshInterval := fs.Duration("dir-refresh-interval", def.DirRefreshInterval, "后台目录刷新间隔（0=禁用）")
+	diskCacheSize := fs.Int64("disk-cache-size", def.DiskCacheSize, "磁盘缓存容量（字节，默认 10GB，0=不限）")
 	fs.Parse(args)
 	// 必须在 Parse 之后检查：-cache-dir "" 会把空值写进指针。
 	if *cacheDir == "" {
@@ -257,6 +309,11 @@ func prepareMount(args []string, getenv func(string) string) (*mountSetup, error
 	}
 	if *bduss == "" {
 		return nil, fmt.Errorf("错误: 必须提供 -bduss 参数\n获取方法: 浏览器登录 pan.baidu.com → F12 → Application → Cookies → BDUSS")
+	}
+	// Core PCS 写路径尚未通过真实账号验证（FIX-03）。默认拒绝，避免“假成功”丢写；
+	// 仅在显式设置 BDFS_ALLOW_CORE_WRITE=1 时允许实验性使用。
+	if *useCorePcs && *enableWrite && os.Getenv("BDFS_ALLOW_CORE_WRITE") != "1" {
+		return nil, fmt.Errorf("错误: -use-core-pcs 的写路径尚未通过真机验证；请暂时使用默认 pan-api，或设置 BDFS_ALLOW_CORE_WRITE=1 进行实验")
 	}
 
 	accountKeyResolved, accountCacheDir := resolveAccountDir(*cacheDir, *accountKey, *bduss)
@@ -373,8 +430,9 @@ func cmdMount(args []string) {
 		}()
 		// 1. 取消所有进行中的 curl 下载（立即杀 curl 子进程）
 		shutdownFn()
-		// 2. 直接退出：内核自动 abort 所有 pending FUSE 操作
-		//    （server.Unmount() 会死锁：fusermount 等内核 drain，但 FUSE server 已阻塞）
+		// 2. 限时卸载：server.Unmount 可能等待内核 drain，不能无限阻塞。
+		unmountBestEffort(server, setup.opts.MountPoint)
+		// 3. 直接退出：内核自动 abort 所有 pending FUSE 操作
 		os.Exit(0)
 	}()
 
@@ -382,6 +440,31 @@ func cmdMount(args []string) {
 	// 干净卸载（fusermount -u / 内核卸载）后触发 shutdown：取消后台上传 + 刷盘收尾
 	shutdownFn()
 	log.Println("已退出")
+}
+
+// unmountBestEffort 限时尝试正常卸载；超时后用系统命令懒卸载/强制卸载。
+// 目的：SIGTERM 后不留下 “Transport endpoint is not connected” 的挂载点。
+func unmountBestEffort(server interface{ Unmount() error }, mountPoint string) {
+	done := make(chan struct{})
+	go func() {
+		_ = server.Unmount()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return
+	case <-time.After(5 * time.Second):
+		log.Printf("正常卸载超时，尝试系统卸载 %s", mountPoint)
+	}
+	for _, args := range [][]string{
+		{"-l", mountPoint},
+		{"-f", mountPoint},
+	} {
+		if err := exec.Command("umount", args...).Run(); err == nil {
+			return
+		}
+	}
+	log.Printf("警告: 自动卸载失败，请手动执行 umount %s", mountPoint)
 }
 
 // ============================================================
@@ -595,7 +678,11 @@ func cmdRecover(args []string) {
 	uploadSess := adapter.NewUploadSession(pcsClient, stagingMgr)
 	cloudFS.SetWriteSupport(stagingMgr, uploadSess)
 
-	recoverEntries(opts.cacheDir, entries, uploadSess.Upload, os.Stdout)
+	recovered, failed := recoverEntries(opts.cacheDir, entries, uploadSess.Upload, os.Stdout)
+	if failed > 0 {
+		fmt.Fprintf(os.Stderr, "恢复完成：%d 成功，%d 失败\n", recovered, failed)
+		os.Exit(1)
+	}
 }
 
 type recoverUploadFunc func(ctx context.Context, localPath, remotePath string, size int64) (*adapter.UploadResult, error)
@@ -610,6 +697,11 @@ func recoverEntries(cacheDir string, entries []adapter.FailedUploadEntry, upload
 
 		info, statErr := os.Stat(localPath)
 		if statErr != nil {
+			if !os.IsNotExist(statErr) {
+				fmt.Fprintf(w, "跳过（无法读取本地暂存：%v，保留记录）\n", statErr)
+				failed++
+				continue
+			}
 			fmt.Fprintln(w, "跳过（本地暂存已不存在，移除记录）")
 			_ = adapter.RemoveFailedUpload(cacheDir, remotePath)
 			continue
@@ -692,8 +784,7 @@ func runRefresh(cacheDir, accountKey, path string, w io.Writer) error {
 // ============================================================
 
 func defaultCacheDir() string {
-	home, _ := os.UserHomeDir()
-	return home + "/.cache/baidupcs-fuse"
+	return config.DefaultOptions().CacheDir
 }
 
 func formatSize(bytes int64) string {
