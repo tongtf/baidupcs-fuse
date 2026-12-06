@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
+
+	"baidupcs-fuse/mount"
 
 	"github.com/qjfoidnh/BaiduPCS-Go/baidupcs"
 	"github.com/qjfoidnh/BaiduPCS-Go/baidupcs/pcserror"
@@ -241,6 +245,27 @@ func TestLocateDownload(t *testing.T) {
 			t.Fatalf("dlink=%q err=%v", dlink, err)
 		}
 	})
+
+	t.Run("skips encrypted and empty urls", func(t *testing.T) {
+		c := &coreLibrary{pcs: &fakePCS{
+			locate: urlInfo(t, `{"urls":[{"url":"http://enc","encrypt":1},{"url":"","encrypt":0},{"url":"https://plain","encrypt":0}]}`),
+			meta:   fd,
+		}}
+		dlink, _, _, _, err := c.LocateDownload(context.Background(), "/a")
+		if err != nil || dlink != "https://plain" {
+			t.Fatalf("dlink=%q err=%v", dlink, err)
+		}
+	})
+
+	t.Run("all encrypted or empty", func(t *testing.T) {
+		c := &coreLibrary{pcs: &fakePCS{
+			locate: urlInfo(t, `{"urls":[{"url":"http://enc","encrypt":1},{"url":"","encrypt":0}]}`),
+			meta:   fd,
+		}}
+		if _, _, _, _, err := c.LocateDownload(context.Background(), "/a"); err == nil {
+			t.Fatal("expected error when no unencrypted URL is available")
+		}
+	})
 }
 
 // 目的：配额数值透传与权限错误映射。
@@ -283,15 +308,26 @@ func TestMutationWrappers(t *testing.T) {
 	}
 }
 
-// 目的：分片上传构造 PUT 请求、透传内容与 MD5，并传播 API 错误。
+// 目的：分片上传构造 multipart POST（字段 uploadedfile）、透传内容与 MD5，并传播 API 错误。
 func TestUploadSlice(t *testing.T) {
-	var gotBody, gotMethod string
+	var (
+		gotMethod, gotCT, gotField, gotBody string
+		gotLen                              int64
+	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		buf := make([]byte, 4)
-		n, _ := r.Body.Read(buf)
-		gotBody = string(buf[:n])
 		gotMethod = r.Method
+		gotCT = r.Header.Get("Content-Type")
+		gotLen = r.ContentLength
+		if err := r.ParseMultipartForm(1 << 20); err == nil {
+			if f, _, err := r.FormFile("uploadedfile"); err == nil {
+				b, _ := io.ReadAll(f)
+				gotField = "uploadedfile"
+				gotBody = string(b)
+				f.Close()
+			}
+		}
 		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, `{"md5":"abc"}`)
 	}))
 	defer srv.Close()
 
@@ -301,14 +337,52 @@ func TestUploadSlice(t *testing.T) {
 	if err != nil || md5 != "abc" {
 		t.Fatalf("UploadSlice = %q,%v", md5, err)
 	}
-	if gotMethod != http.MethodPut || gotBody != "data" {
-		t.Fatalf("request method=%q body=%q", gotMethod, gotBody)
+	if gotMethod != http.MethodPost {
+		t.Fatalf("request method=%q, want POST", gotMethod)
+	}
+	if !strings.HasPrefix(gotCT, "multipart/form-data") {
+		t.Fatalf("content-type=%q, want multipart/form-data", gotCT)
+	}
+	if gotField != "uploadedfile" || gotBody != "data" {
+		t.Fatalf("field=%q body=%q", gotField, gotBody)
+	}
+	if gotLen <= int64(len("data")) {
+		t.Fatalf("content-length=%d, want multipart body size > %d", gotLen, len("data"))
 	}
 
 	f = &fakePCS{uploadErr: &fakeError{code: -9, msg: "gone"}}
 	c = &coreLibrary{pcs: f}
 	if _, err := c.UploadSlice(context.Background(), "uid", "/a", 1, 0, []byte("x")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("err=%v, want ErrNotExist", err)
+	}
+}
+
+// 目的：return_type != 2 必须让调用方回退到真实分片上传。
+func TestCoreRapidMissReturnsNeedUpload(t *testing.T) {
+	for _, rt := range []int{0, 1, 3} {
+		if err := rapidResultError(rt); !errors.Is(err, mount.ErrNeedUpload) {
+			t.Errorf("returnType=%d => %v, want ErrNeedUpload", rt, err)
+		}
+	}
+	if err := rapidResultError(2); err != nil {
+		t.Fatalf("returnType=2 => %v, want nil", err)
+	}
+}
+
+// 目的：取消的 ctx 必须在调用底层 API 前短路返回，避免取消后继续请求。
+func TestContextCanceledShortCircuits(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	c := &coreLibrary{pcs: &fakePCS{}}
+	if _, err := c.Stat(ctx, "/a"); !errors.Is(err, context.Canceled) {
+		t.Errorf("Stat err=%v, want context.Canceled", err)
+	}
+	if err := c.Mkdir(ctx, "/d"); !errors.Is(err, context.Canceled) {
+		t.Errorf("Mkdir err=%v, want context.Canceled", err)
+	}
+	if _, err := c.UploadSlice(ctx, "uid", "/a", 0, 0, []byte("x")); !errors.Is(err, context.Canceled) {
+		t.Errorf("UploadSlice err=%v, want context.Canceled", err)
 	}
 }
 
@@ -354,6 +428,7 @@ func TestToError(t *testing.T) {
 		{-14, os.ErrPermission},
 		{-9, os.ErrNotExist},
 		{-10, os.ErrNotExist},
+		{-8, os.ErrExist},
 		{-11, os.ErrExist},
 	}
 	for _, tt := range cases {
@@ -372,5 +447,16 @@ func TestToError(t *testing.T) {
 	err := toError(&fakeError{code: 42, err: errors.New("network down")})
 	if err == nil || err.Error() != "pcs error 42: network down" {
 		t.Errorf("fallback => %v", err)
+	}
+}
+
+// 目的：Core 模式 rename 覆盖等场景需要把 -8/-11 都映射为 EEXIST。
+func TestCoreEEXISTMapping(t *testing.T) {
+	c := &coreLibrary{pcs: &fakePCS{renameErr: &fakeError{code: -8, msg: "exists"}}}
+	if err := c.Rename(context.Background(), "/a", "/b"); !errors.Is(err, os.ErrExist) {
+		t.Errorf("Rename(-8) => %v, want ErrExist", err)
+	}
+	if err := toError(&fakeError{code: -11, msg: "exists"}); !errors.Is(err, os.ErrExist) {
+		t.Errorf("toError(-11) => %v, want ErrExist", err)
 	}
 }

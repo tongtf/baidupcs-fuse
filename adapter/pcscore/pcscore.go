@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"strings"
 	"time"
+
+	"baidupcs-fuse/mount"
 
 	"github.com/qjfoidnh/BaiduPCS-Go/baidupcs"
 	"github.com/qjfoidnh/BaiduPCS-Go/baidupcs/pcserror"
@@ -83,6 +86,9 @@ type coreLibrary struct {
 }
 
 func (c *coreLibrary) Stat(ctx context.Context, path string) (*FileMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	fd, pcsErr := c.pcs.FilesDirectoriesMeta(path)
 	if pcsErr != nil {
 		return nil, toError(pcsErr)
@@ -99,6 +105,9 @@ func (c *coreLibrary) Stat(ctx context.Context, path string) (*FileMeta, error) 
 }
 
 func (c *coreLibrary) ReadDir(ctx context.Context, path string) ([]*FileMeta, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	fdl, pcsErr := c.pcs.FilesDirectoriesList(path, &baidupcs.OrderOptions{})
 	if pcsErr != nil {
 		return nil, toError(pcsErr)
@@ -120,6 +129,9 @@ func (c *coreLibrary) ReadDir(ctx context.Context, path string) ([]*FileMeta, er
 }
 
 func (c *coreLibrary) LocateDownload(ctx context.Context, path string) (dlink string, fsID int64, size int64, mtimeSec int64, err error) {
+	if err := ctx.Err(); err != nil {
+		return "", 0, 0, 0, err
+	}
 	info, pcsErr := c.pcs.LocateDownload(path)
 	if pcsErr != nil {
 		return "", 0, 0, 0, toError(pcsErr)
@@ -129,12 +141,20 @@ func (c *coreLibrary) LocateDownload(ctx context.Context, path string) (dlink st
 		return "", 0, 0, 0, fmt.Errorf("no download URLs returned")
 	}
 
-	dlink = info.URLs[0].URL
+	// 只使用非加密且非空的链接；https 优先。加密链接交给下载器会失败。
 	for _, u := range info.URLs {
-		if strings.HasPrefix(u.URL, "https://") {
+		if u.Encrypt != 0 || u.URL == "" {
+			continue
+		}
+		if dlink == "" || strings.HasPrefix(u.URL, "https://") {
 			dlink = u.URL
+		}
+		if strings.HasPrefix(dlink, "https://") {
 			break
 		}
+	}
+	if dlink == "" {
+		return "", 0, 0, 0, fmt.Errorf("no usable download URL returned (all encrypted or empty)")
 	}
 
 	fd, pcsErr2 := c.pcs.FilesDirectoriesMeta(path)
@@ -146,6 +166,9 @@ func (c *coreLibrary) LocateDownload(ctx context.Context, path string) (dlink st
 }
 
 func (c *coreLibrary) QuotaInfo(ctx context.Context) (total, used int64, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
 	quota, used, pcsErr := c.pcs.QuotaInfo()
 	if pcsErr != nil {
 		return 0, 0, toError(pcsErr)
@@ -154,6 +177,9 @@ func (c *coreLibrary) QuotaInfo(ctx context.Context) (total, used int64, err err
 }
 
 func (c *coreLibrary) Mkdir(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	pcsErr := c.pcs.Mkdir(path)
 	if pcsErr != nil {
 		return toError(pcsErr)
@@ -162,6 +188,9 @@ func (c *coreLibrary) Mkdir(ctx context.Context, path string) error {
 }
 
 func (c *coreLibrary) Remove(ctx context.Context, paths ...string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	pcsErr := c.pcs.Remove(paths...)
 	if pcsErr != nil {
 		return toError(pcsErr)
@@ -170,6 +199,9 @@ func (c *coreLibrary) Remove(ctx context.Context, paths ...string) error {
 }
 
 func (c *coreLibrary) Rename(ctx context.Context, from, to string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	pcsErr := c.pcs.Rename(from, to)
 	if pcsErr != nil {
 		return toError(pcsErr)
@@ -178,14 +210,29 @@ func (c *coreLibrary) Rename(ctx context.Context, from, to string) error {
 }
 
 func (c *coreLibrary) RapidUpload(ctx context.Context, remotePath string, size int64, contentMD5, sliceMD5, dataContent, policy, uploadID string, blockListMD5 []string) error {
-	pcsErr, _ := c.raw.RapidUpload(remotePath, policy, uploadID, contentMD5, sliceMD5, dataContent, "", 0, 0, size, 0, blockListMD5)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	pcsErr, jsonData := c.raw.RapidUpload(remotePath, policy, uploadID, contentMD5, sliceMD5, dataContent, "", 0, 0, size, 0, blockListMD5)
 	if pcsErr != nil {
 		return toError(pcsErr)
+	}
+	return rapidResultError(jsonData.ReturnType)
+}
+
+// rapidResultError 将 precreate 的 return_type 转成错误：
+// 只有 2 表示秒传成功；1（需真实上传）或其它值都必须让调用方回退到分片上传。
+func rapidResultError(returnType int) error {
+	if returnType != 2 {
+		return mount.ErrNeedUpload
 	}
 	return nil
 }
 
 func (c *coreLibrary) PrecreateUpload(ctx context.Context, remotePath string, size int64, blockListMD5 []string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	pcsErr, jsonData := c.raw.FakeRapidUpload(remotePath, "overwrite", size)
 	if pcsErr != nil {
 		return "", toError(pcsErr)
@@ -194,14 +241,17 @@ func (c *coreLibrary) PrecreateUpload(ctx context.Context, remotePath string, si
 }
 
 func (c *coreLibrary) UploadSlice(ctx context.Context, uploadID, remotePath string, seq int, offset int64, data []byte) (string, error) {
-	reader := bytes.NewReader(data)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	uploadFunc := func(uploadURL string, jar http.CookieJar) (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, "PUT", uploadURL, reader)
+		body, contentType := buildUploadMultipartBody(data)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, body)
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("Content-Length", fmt.Sprintf("%d", len(data)))
+		req.Header.Set("Content-Type", contentType)
+		req.ContentLength = int64(body.Len())
 		client := &http.Client{Jar: jar, Timeout: c.timeout}
 		return client.Do(req)
 	}
@@ -213,7 +263,25 @@ func (c *coreLibrary) UploadSlice(ctx context.Context, uploadID, remotePath stri
 	return md5, nil
 }
 
+// buildUploadMultipartBody 构建上游 BaiduPCS-Go 兼容的分片上传体：
+// POST multipart/form-data，字段名 uploadedfile。
+func buildUploadMultipartBody(data []byte) (*bytes.Buffer, string) {
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	part, err := w.CreateFormFile("uploadedfile", "blob")
+	if err != nil {
+		// CreateFormFile 仅在内部写入失败时出错；返回空体仍保持可用的 Content-Type。
+		return &buf, w.FormDataContentType()
+	}
+	_, _ = part.Write(data)
+	_ = w.Close()
+	return &buf, w.FormDataContentType()
+}
+
 func (c *coreLibrary) CreateSuperFile(ctx context.Context, uploadID, remotePath string, size int64, checksumMap map[int]string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	pcsErr := c.pcs.UploadCreateSuperFile(uploadID, "overwrite", size, remotePath, checksumMap)
 	if pcsErr != nil {
 		return toError(pcsErr)
@@ -234,6 +302,7 @@ func (c *coreLibrary) UpdateStoken(newToken string) {
 //
 //	-6  → os.ErrPermission  (BDUSS/STOKEN 无效或过期)
 //	-7  → os.ErrPermission  (权限不足)
+//	-8  → os.ErrExist       (目标已存在)
 //	-9  → os.ErrNotExist    (文件不存在)
 //	-10 → os.ErrNotExist    (文件已删除)
 //	-11 → os.ErrExist       (目标已存在)
@@ -252,7 +321,7 @@ func toError(pcsErr pcserror.Error) error {
 		return os.ErrPermission
 	case errCode == -9 || errCode == -10:
 		return os.ErrNotExist
-	case errCode == -11:
+	case errCode == -8 || errCode == -11:
 		return os.ErrExist
 	case strings.Contains(errMsg, "Permission"):
 		return os.ErrPermission

@@ -13,7 +13,6 @@ import (
 	"math/rand"
 	"mime/multipart"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"sort"
@@ -35,6 +34,18 @@ func normalizeHTTPTimeout(d time.Duration) time.Duration {
 		return defaultHTTPTimeout
 	}
 	return d
+}
+
+// minSliceUploadTimeout 是分片上传的最短超时。元数据/普通 API 的超时
+// （默认 60s，可被 --http-timeout 配成更小）不足以覆盖慢上行的大分片，
+// 因此分片上传单独放宽，避免大分片被误杀。
+const minSliceUploadTimeout = 10 * time.Minute
+
+func sliceUploadTimeout(base time.Duration) time.Duration {
+	if base < minSliceUploadTimeout {
+		return minSliceUploadTimeout
+	}
+	return base
 }
 
 // panClient Pan API 直连客户端（仅需 BDUSS）。
@@ -77,26 +88,14 @@ func NewPanClient(bduss, stoken string, httpTimeout time.Duration) PCSClient {
 // 必须在启动异步 UID goroutine 之前设置 base，避免测试访问真实网络。
 func newPanClientWithBase(bduss, stoken string, httpTimeout time.Duration, base string) *panClient {
 	httpTimeout = normalizeHTTPTimeout(httpTimeout)
-	jar, _ := cookiejar.New(nil)
-	// 标准 cookiejar 仅用于 get/post 辅助方法
-	// precreate/upload 等需要手动设置 Cookie header（百度 API 域名匹配特殊）
-	panURL, _ := url.Parse("https://pan.baidu.com")
-	pcsURL, _ := url.Parse("https://pcs.baidu.com")
-	dpcsURL, _ := url.Parse("https://d.pcs.baidu.com")
-	cookies := []*http.Cookie{
-		{Name: "BDUSS", Value: bduss},
-	}
-	if stoken != "" {
-		cookies = append(cookies, &http.Cookie{Name: "STOKEN", Value: stoken})
-	}
-	jar.SetCookies(panURL, cookies)
-	jar.SetCookies(pcsURL, cookies)
-	jar.SetCookies(dpcsURL, cookies)
 
+	// 仅使用手动 Cookie header（百度 API 域名匹配特殊，标准 cookiejar 不可靠）。
+	// 不再给 http.Client 绑定 Jar：否则手动 Cookie 与 Jar 会叠加出重复/过期的
+	// BDUSS/STOKEN（UpdateStoken 也无法同步已写入 Jar 的旧值）。
 	c := &panClient{
 		bduss:   bduss,
 		stoken:  stoken,
-		client:  &http.Client{Jar: jar, Timeout: httpTimeout},
+		client:  &http.Client{Timeout: httpTimeout},
 		ua:      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
 		panBase: base,
 		pcsBase: base,
@@ -130,6 +129,8 @@ func (c *panClient) getStoken() string {
 }
 
 // UpdateStoken 更新 STOKEN（供 StokenRefresher 回调）。
+// 客户端没有 cookiejar，所有请求在发送时从该字段读取 Cookie，
+// 因此刷新后不会残留旧 STOKEN。
 func (c *panClient) UpdateStoken(newToken string) {
 	c.stokenMu.Lock()
 	c.stoken = newToken
@@ -215,17 +216,25 @@ func devUID(bduss string) string {
 }
 
 // locateDownloadSign 计算 locatedownload 签名参数。
-// 算法：SHA1(SHA1(BDUSS) + UID + magic + timestamp + devUID)
+// 算法：SHA1(hex(SHA1(BDUSS)) + UID + magic + timestamp + devUID)
 func locateDownloadSign(uid uint64, bduss string) (timestamp, rand, devUIDStr string) {
 	timestamp = strconv.FormatInt(time.Now().Unix(), 10)
 	devUIDStr = devUID(bduss)
+	rand = locateDownloadSignWithTimeAndDevUID(uid, bduss, timestamp, devUIDStr)
+	return
+}
 
-	// SHA1(BDUSS)
+// locateDownloadSignWithTimeAndDevUID 允许注入固定时间与设备标识，便于已知向量测试。
+// 注意：外层 SHA1 写入的是 hex(SHA1(BDUSS)) 的 40 字节 ASCII，而不是原始 20 字节摘要；
+// 若写入原始摘要，取链签名会被服务端拒绝。
+func locateDownloadSignWithTimeAndDevUID(uid uint64, bduss, timestamp, devUIDStr string) string {
+	// SHA1(BDUSS) 的十六进制表示（40 ASCII 字节），与上游 netdisksign 一致。
 	bdussHash := sha1.Sum([]byte(bduss))
+	bdussHex := hex.EncodeToString(bdussHash[:])
 
-	// SHA1(SHA1(BDUSS) + UID + magic + timestamp + devUID)
+	// SHA1(hex(SHA1(BDUSS)) + UID + magic + timestamp + devUID)
 	randHash := sha1.New()
-	randHash.Write(bdussHash[:])
+	randHash.Write([]byte(bdussHex))
 	randHash.Write([]byte(strconv.FormatUint(uid, 10)))
 	// 魔术字节（BaiduPCS-Go netdisksign 包固定值）
 	randHash.Write([]byte{
@@ -236,9 +245,7 @@ func locateDownloadSign(uid uint64, bduss string) (timestamp, rand, devUIDStr st
 	})
 	randHash.Write([]byte(timestamp))
 	randHash.Write([]byte(devUIDStr))
-	rand = hex.EncodeToString(randHash.Sum(nil))
-
-	return
+	return hex.EncodeToString(randHash.Sum(nil))
 }
 
 // getDlinkLocateDownload 使用 PCS API locatedownload 获取下载链接（带网盘签名）。
@@ -388,12 +395,21 @@ func (c *panClient) statByFilemetas(ctx context.Context, path string) (*mount.Re
 	}, nil
 }
 
-func (c *panClient) ReadDir(ctx context.Context, path string) ([]*mount.RemoteEntry, error) {
-	const pageSize = 1000
-	const maxEntries = 200000
+const (
+	readDirPageSize   = 1000
+	readDirMaxEntries = 200000
+)
 
+func (c *panClient) ReadDir(ctx context.Context, path string) ([]*mount.RemoteEntry, error) {
+	return c.readDirPaged(ctx, path, readDirPageSize, readDirMaxEntries)
+}
+
+// readDirPaged 分页读取目录；pageSize/maxEntries 可注入以便测试上限行为。
+// 达到 maxEntries 且最后一页仍满页时返回显式错误，绝不静默截断。
+func (c *panClient) readDirPaged(ctx context.Context, path string, pageSize, maxEntries int) ([]*mount.RemoteEntry, error) {
 	entries := make([]*mount.RemoteEntry, 0, pageSize)
 	seen := make(map[int64]struct{}, pageSize)
+	reachedEnd := false
 	for start := 0; start < maxEntries; start += pageSize {
 		apiURL := fmt.Sprintf(
 			"%s/api/list?dir=%s&order=name&start=%d&limit=%d",
@@ -449,8 +465,12 @@ func (c *panClient) ReadDir(ctx context.Context, path string) ([]*mount.RemoteEn
 		}
 		if len(result.List) < pageSize || added == 0 {
 			// added==0 防御服务端忽略 start 参数导致同一页被反复返回。
+			reachedEnd = true
 			break
 		}
+	}
+	if !reachedEnd {
+		return nil, fmt.Errorf("readdir %q: more than %d entries, refusing to truncate", path, maxEntries)
 	}
 	sort.SliceStable(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	return entries, nil
@@ -602,8 +622,8 @@ func (c *panClient) Remove(ctx context.Context, paths ...string) error {
 func (c *panClient) Rename(ctx context.Context, from, to string) error {
 	// Pan API: /api/filemanager?op=rename
 	apiURL := c.panBaseURL() + "/api/filemanager?op=rename"
-	fileList := fmt.Sprintf("[[%q,%q]]", from, to)
-	body := "filelist=" + url.QueryEscape(fileList)
+	fileListBytes, _ := json.Marshal([][2]string{{from, to}})
+	body := "filelist=" + url.QueryEscape(string(fileListBytes))
 	resp, err := c.post(ctx, apiURL, body)
 	if err != nil {
 		return err
@@ -736,7 +756,12 @@ func (c *panClient) UploadSlice(ctx context.Context, uploadID, remotePath string
 	}
 	req.Header.Set("Cookie", cookieVal)
 
-	resp, err := c.client.Do(req)
+	// 分片上传不复用全局客户端超时：复制客户端（共享 Transport/连接池），
+	// 仅放宽 Timeout，避免 120s/60s 的全局上限误杀慢上行的大分片。
+	// 调用方 ctx 仍可通过 NewRequestWithContext 取消。
+	client := *c.client
+	client.Timeout = sliceUploadTimeout(c.client.Timeout)
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -219,6 +220,21 @@ func TestDevUIDAndSign(t *testing.T) {
 	ts, rand, dev := locateDownloadSign(9, "bduss")
 	if len(ts) < 10 || len(rand) != 40 || dev != d {
 		t.Fatalf("ts=%q rand=%q dev=%q", ts, rand, dev)
+	}
+}
+
+// 目的：用上游 BaiduPCS-Go netdisksign 的已知向量校验签名，防止外层 SHA1
+// 误用原始 20 字节摘要而不是 hex(SHA1(BDUSS)) 的 40 字节 ASCII。
+func TestLocateDownloadSignVector(t *testing.T) {
+	const want = "b6bb7a6f46899e181baea58798d4fdb889775c2c"
+	got := locateDownloadSignWithTimeAndDevUID(
+		10086,
+		"test_bduss",
+		"1571140066",
+		"O|1E67351CCE80B2CF48DB511CD77ACD9F",
+	)
+	if got != want {
+		t.Fatalf("sign=%q, want %q", got, want)
 	}
 }
 
@@ -486,6 +502,59 @@ func TestReadDir(t *testing.T) {
 		defer cancel()
 		if _, err := c.ReadDir(ctx, "/"); err == nil {
 			t.Fatal("expected error")
+		}
+	})
+}
+
+// 目的：达到最大条目数且最后一页仍满页时必须显式报错，不能静默截断。
+func TestReadDirCapExceeded(t *testing.T) {
+	fullPage := func(w http.ResponseWriter, r *http.Request) {
+		start, _ := strconv.Atoi(r.URL.Query().Get("start"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		var b strings.Builder
+		b.WriteString(`{"errno":0,"list":[`)
+		for i := 0; i < limit; i++ {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			id := start + i + 1
+			fmt.Fprintf(&b, `{"fs_id":%d,"server_filename":"f%06d","path":"/f%06d"}`, id, id, id)
+		}
+		b.WriteString(`]}`)
+		io.WriteString(w, b.String())
+	}
+
+	t.Run("overflow errors", func(t *testing.T) {
+		c, _ := testPanClient(t, fullPage)
+		_, err := c.readDirPaged(context.Background(), "/big", 2, 4)
+		if err == nil || !strings.Contains(err.Error(), "more than 4 entries") {
+			t.Fatalf("err=%v, want explicit cap error", err)
+		}
+	})
+
+	t.Run("under cap succeeds", func(t *testing.T) {
+		c, _ := testPanClient(t, func(w http.ResponseWriter, r *http.Request) {
+			start, _ := strconv.Atoi(r.URL.Query().Get("start"))
+			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+			n := limit
+			if start >= 2 {
+				n = 1 // last page partially full
+			}
+			var b strings.Builder
+			b.WriteString(`{"errno":0,"list":[`)
+			for i := 0; i < n; i++ {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				id := start + i + 1
+				fmt.Fprintf(&b, `{"fs_id":%d,"server_filename":"f%06d","path":"/f%06d"}`, id, id, id)
+			}
+			b.WriteString(`]}`)
+			io.WriteString(w, b.String())
+		})
+		entries, err := c.readDirPaged(context.Background(), "/small", 2, 4)
+		if err != nil || len(entries) != 3 {
+			t.Fatalf("entries=%d err=%v, want 3,nil", len(entries), err)
 		}
 	})
 }
@@ -907,6 +976,58 @@ func TestUploadSlice(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// 目的：全局元数据超时较短时，分片上传仍应使用放宽后的超时，避免慢上行被误杀。
+func TestUploadSliceSlowUploadTimeout(t *testing.T) {
+	data := []byte("slow-slice")
+	sum := md5.Sum(data)
+	wantMD5 := hex.EncodeToString(sum[:])
+
+	c, _ := testPanClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseMultipartForm(1 << 20)
+		time.Sleep(150 * time.Millisecond)
+		io.WriteString(w, `{"error_code":0,"md5":"`+wantMD5+`"}`)
+	})
+	// 若沿用 c.client.Timeout，这个慢响应会失败；分片上传使用独立的 >=10m 超时。
+	c.client.Timeout = 30 * time.Millisecond
+
+	got, err := c.UploadSlice(context.Background(), "uid", "/a", 0, 0, data)
+	if err != nil || got != wantMD5 {
+		t.Fatalf("UploadSlice=%q,%v, want %q,nil", got, err, wantMD5)
+	}
+}
+
+// 目的：刷新 STOKEN 后请求只带一份 BDUSS/STOKEN，且不残留旧值。
+func TestSingleCookieAfterRefresh(t *testing.T) {
+	got := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/gettemplatevariable") {
+			io.WriteString(w, `{"errno":0,"result":{"uk":7}}`)
+			return
+		}
+		got <- strings.Join(r.Header.Values("Cookie"), "; ")
+		io.WriteString(w, `{"errno":0}`)
+	}))
+	defer srv.Close()
+
+	c := newPanClientWithBase("bduss-x", "stoken-old", 0, srv.URL)
+	defer c.client.CloseIdleConnections()
+	c.UpdateStoken("stoken-new")
+
+	if err := c.Mkdir(context.Background(), "/d"); err != nil {
+		t.Fatal(err)
+	}
+	cookie := <-got
+	if n := strings.Count(cookie, "BDUSS="); n != 1 {
+		t.Fatalf("BDUSS count=%d, cookie=%q", n, cookie)
+	}
+	if n := strings.Count(cookie, "STOKEN="); n != 1 {
+		t.Fatalf("STOKEN count=%d, cookie=%q", n, cookie)
+	}
+	if !strings.Contains(cookie, "STOKEN=stoken-new") || strings.Contains(cookie, "stoken-old") {
+		t.Fatalf("cookie after refresh=%q", cookie)
+	}
 }
 
 // 目的：根目录与嵌套路径的 target_path 构造，以及 errno/解码/网络错误。
