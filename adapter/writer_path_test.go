@@ -7,9 +7,11 @@ import (
 
 func TestWriter_DynamicRemotePath(t *testing.T) {
 	w := &baiduRemoteWriter{path: "/old"}
-	w.SetPathProvider(func() (string, bool) { return "/new", true })
-	if got, linked := w.remotePathLocked(); got != "/new" || !linked {
+	w.SetPathProvider(func() (string, bool, func()) { return "/new", true, func() {} })
+	if got, linked, release := w.remotePathLocked(); got != "/new" || !linked {
 		t.Fatalf("remotePathLocked=(%q,%v), want /new,true", got, linked)
+	} else {
+		release()
 	}
 }
 
@@ -17,7 +19,7 @@ func TestWriter_UnlinkedDiscardsData(t *testing.T) {
 	w := &baiduRemoteWriter{
 		session: &writeSession{},
 		path:    "/old",
-		pathFn:  func() (string, bool) { return "/old", false },
+		pathFn:  func() (string, bool, func()) { return "/old", false, func() {} },
 	}
 	w.session.MarkDirty()
 	if err := w.syncLocked(context.Background(), false); err != nil {

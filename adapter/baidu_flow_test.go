@@ -124,12 +124,12 @@ func TestWriter_WriteTruncateResetState(t *testing.T) {
 	if err := w.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// Sync 后保留 writer 与 staging，但 dirty 清除；尾部已从旧版本回填为 "abCDEF"。
+	// Sync 后保留 writer 与 staging，但 dirty 清除；shrink 后扩容必须零填充 [2,6)。
 	if w.Size() != 6 || w.Dirty() || mgr.IsDirty("/dir/f") || reader.closed.Load() != 0 {
 		t.Fatalf("after sync size=%d dirty=%v readerClosed=%d", w.Size(), w.Dirty(), reader.closed.Load())
 	}
-	if got, _ := w.ReadFrom(ctx, 0, 6); string(got) != "abCDEF" {
-		t.Fatalf("tail not preserved: %q", got)
+	if got, _ := w.ReadFrom(ctx, 0, 6); string(got) != "ab\x00\x00\x00\x00" {
+		t.Fatalf("tail not zero-filled: %q", got)
 	}
 
 	if err := w.Write(ctx, 6, []byte("Z")); err != nil {

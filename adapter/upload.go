@@ -66,13 +66,13 @@ type UploadResult struct {
 
 // Upload 执行上传：检查空文件 → RapidUpload → 分片上传 → 合并。
 func (u *UploadSession) Upload(ctx context.Context, stagingPath, remotePath string, size int64) (*UploadResult, error) {
+	// 无论成功/失败，上传终了即清除进度标记：失败上传不应再挂在 status 里显示“活跃/卡死”。
+	defer RemoveProgress(u.stagingMgr.CacheDir(), remotePath)
+
 	// 空文件处理（AUDIT-004）
 	if size == 0 {
 		return u.uploadEmptyFile(ctx, remotePath)
 	}
-
-	// 无论成功/失败，上传终了即清除进度标记：失败上传不应再挂在 status 里显示“活跃/卡死”。
-	defer RemoveProgress(u.stagingMgr.CacheDir(), remotePath)
 
 	file, err := os.Open(stagingPath)
 	if err != nil {
@@ -89,13 +89,12 @@ func (u *UploadSession) UploadFile(ctx context.Context, file *os.File, remotePat
 		return u.uploadEmptyFile(ctx, remotePath)
 	}
 
-	// 计算分片大小（AUDIT-012: >4GB 自动放大）
+	// 计算分片大小（AUDIT-012: >4GB 自动放大，保证分片数不超过 1024）
 	sliceSize := u.sliceSize
 	if size > 4*1024*1024*1024 {
 		sliceSize = maxInt64(4*1024*1024, int64(math.Ceil(float64(size)/1024)))
-		if sliceSize > 64*1024*1024 {
-			sliceSize = 64 * 1024 * 1024 // 上限，避免大文件把单片 buffer 撑到 GB 级
-		}
+		// 不再硬编码 64MB 上限：否则 >64GB 文件分片数会超过 1024。
+		// 超大文件的分片 buffer 会相应变大，需由调用方控制并发。
 	}
 
 	blocks, err := u.computeBlockList(file, size, sliceSize)
@@ -461,6 +460,17 @@ func LoadFailedUploads(cacheDir string) ([]FailedUploadEntry, error) {
 
 // RemoveFailedUpload 从失败清单中删除一条；保留其余条目。
 func RemoveFailedUpload(cacheDir, remotePath string) error {
+	return removeFailedUpload(cacheDir, remotePath, "")
+}
+
+// RemoveFailedUploadKeeping 删除记录，但保留 keepLocal 指向的 staging 文件。
+// syncLocked 成功提交后调用：失败记录可能指向当前仍在使用的新 session 文件，
+// 不能把它删掉。
+func RemoveFailedUploadKeeping(cacheDir, remotePath, keepLocal string) error {
+	return removeFailedUpload(cacheDir, remotePath, keepLocal)
+}
+
+func removeFailedUpload(cacheDir, remotePath, keepLocal string) error {
 	failedMu.Lock()
 	defer failedMu.Unlock()
 	manifestPath := filepath.Join(cacheDir, "failed-uploads", "manifest.json")
@@ -476,15 +486,29 @@ func RemoveFailedUpload(cacheDir, remotePath string) error {
 		return fmt.Errorf("failed upload manifest is corrupt; refusing to rewrite: %w", perr)
 	}
 	kept := entries[:0]
+	var removed []string
 	for _, e := range entries {
-		if e.RemotePath != remotePath {
-			kept = append(kept, e)
+		if e.RemotePath == remotePath {
+			if e.LocalPath != "" && e.LocalPath != keepLocal {
+				removed = append(removed, e.LocalPath)
+			}
+			continue
 		}
+		kept = append(kept, e)
 	}
 	if len(kept) == 0 {
-		return os.Remove(manifestPath)
+		if err := os.Remove(manifestPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	} else if err := writeFailedManifestLocked(manifestPath, FailedUploadManifest{Entries: kept}); err != nil {
+		return err
 	}
-	return writeFailedManifestLocked(manifestPath, FailedUploadManifest{Entries: kept})
+	// 清单已落盘后再删旧 staging；否则崩溃会留下指向不存在文件的记录。
+	for _, p := range removed {
+		_ = os.Remove(p)
+		_ = os.Remove(filepath.Dir(p))
+	}
+	return nil
 }
 
 func parseFailedManifest(data []byte) ([]FailedUploadEntry, error) {

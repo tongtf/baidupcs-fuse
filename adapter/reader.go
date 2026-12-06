@@ -220,6 +220,9 @@ func (fs *BaiduCloudFS) resolveDlink(ctx context.Context, path string, fsID, siz
 			return "", classifyErr(lerr)
 		}
 		if gotFSID != fsID || gotSize != size || gotMtime != mtime {
+			if fs.metaInvalidate != nil {
+				fs.metaInvalidate(path)
+			}
 			return "", mount.ErrVersionConflict
 		}
 		dlink = gotDlink
@@ -252,6 +255,9 @@ func (fs *BaiduCloudFS) OpenRead(ctx context.Context, path string) (mount.Remote
 		return nil, fmt.Errorf("OpenRead %s: stat returned nil entry", path)
 	}
 	pinned := *entry
+	// 在 pin 时刻立即捕获块缓存版本：之后 verify/dlink 期间的 commit 必须让
+	// 这个旧版本 reader 无法回填新 epoch 缓存。
+	pinnedEpoch := fs.BlockEpoch(pinned.FSID)
 
 	type statResult struct {
 		entry *mount.RemoteEntry
@@ -305,7 +311,7 @@ func (fs *BaiduCloudFS) OpenRead(ctx context.Context, path string) (mount.Remote
 		stopCh:     make(chan struct{}),
 		bfs:        fs,
 		path:       path,
-		cacheEpoch: fs.BlockEpoch(verify.entry.FSID),
+		cacheEpoch: pinnedEpoch,
 	}
 
 	if fs.stats != nil {

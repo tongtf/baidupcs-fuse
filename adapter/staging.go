@@ -141,9 +141,8 @@ func (s *writeSession) Remove() error {
 	if err := os.Remove(s.tmpPath); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	// 尝试清理父目录（空则删，不空则忽略）
-	dir := filepath.Dir(s.tmpPath)
-	os.Remove(dir)
+	// 不删除父目录：并发的 Open 可能刚创建同名目录并准备 CreateTemp，
+	// 在锁外 Remove(dir) 会让它得到 ENOENT。空目录由后续 CloseAndRemove 复用/忽略。
 	return nil
 }
 

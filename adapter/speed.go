@@ -120,6 +120,7 @@ type TransferTask struct {
 	Done      int64 // 已传输字节
 	IsUpload  bool
 	StartedAt time.Time
+	Refs      int `json:"-"` // 同一路径并发句柄数（内部计数，不对外输出）
 }
 
 // NewTransferStats 创建全局传输统计。
@@ -173,14 +174,23 @@ func (s *TransferStats) EndUpload(path string) {
 	s.mu.Unlock()
 }
 
-// StartDownload 开始追踪一个下载任务。
+// StartDownload 开始追踪一个下载任务；同路径多句柄共享计数。
 func (s *TransferStats) StartDownload(path string, totalSize int64) {
 	s.mu.Lock()
+	if t, ok := s.downloads[path]; ok {
+		t.Refs++
+		if totalSize > t.TotalSize {
+			t.TotalSize = totalSize
+		}
+		s.mu.Unlock()
+		return
+	}
 	s.downloads[path] = &TransferTask{
 		Path:      path,
 		TotalSize: totalSize,
 		IsUpload:  false,
 		StartedAt: time.Now(),
+		Refs:      1,
 	}
 	s.mu.Unlock()
 }
@@ -188,7 +198,12 @@ func (s *TransferStats) StartDownload(path string, totalSize int64) {
 // EndDownload 结束追踪一个下载任务。
 func (s *TransferStats) EndDownload(path string) {
 	s.mu.Lock()
-	delete(s.downloads, path)
+	if t, ok := s.downloads[path]; ok {
+		t.Refs--
+		if t.Refs <= 0 {
+			delete(s.downloads, path)
+		}
+	}
 	s.mu.Unlock()
 }
 
@@ -215,6 +230,7 @@ type ProgressLogger struct {
 	stats    *TransferStats
 	interval time.Duration
 	stopCh   chan struct{}
+	stopOnce sync.Once
 }
 
 // NewProgressLogger 创建进度日志器。
@@ -236,7 +252,7 @@ func (l *ProgressLogger) Start() {
 
 // Stop 停止周期输出。
 func (l *ProgressLogger) Stop() {
-	close(l.stopCh)
+	l.stopOnce.Do(func() { close(l.stopCh) })
 }
 
 func (l *ProgressLogger) loop() {

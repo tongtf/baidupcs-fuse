@@ -110,6 +110,13 @@ func (c *DlinkCache) Set(fsID int64, dlink string, path string, version ...int64
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// 已存在同 key：直接更新，不触发容量淘汰（否则重复 Set 会无谓挤掉其他条目）。
+	if e, ok := c.dlinks[key]; ok {
+		e.dlink = dlink
+		e.path = path
+		e.expireAt = time.Now().Add(c.ttl)
+		return
+	}
 	// 容量淘汰：先清过期，再淘汰最早到期的条目。
 	if c.maxEntries > 0 && len(c.dlinks) >= c.maxEntries {
 		now := time.Now()
@@ -322,7 +329,11 @@ func (fs *BaiduCloudFS) StatFS(ctx context.Context) (*mount.FSStats, error) {
 	if err != nil {
 		return nil, classifyErr(err)
 	}
-	return &mount.FSStats{Total: total, Used: used, Free: total - used}, nil
+	free := total - used
+	if free < 0 {
+		free = 0
+	}
+	return &mount.FSStats{Total: total, Used: used, Free: free}, nil
 }
 
 // Mkdir（T6.4）。
@@ -410,10 +421,13 @@ type baiduRemoteWriter struct {
 	deps       writerDeps
 	// pathFn 在 commit 时动态解析远端路径：打开中的文件被 rename 后，
 	// 必须提交到新路径；若 inode 已被 unlink/孤立，返回 linked=false 丢弃数据。
-	pathFn func() (string, bool)
+	// release 由 fuse 层提供，用于在 commit 期间持有 rename 读锁。
+	pathFn func() (path string, linked bool, release func())
 
 	opMu          sync.Mutex
 	targetSize    int64 // 逻辑目标大小（上传大小）
+	zeroStart     int64 // 最近一次 shrink 的位置：>= 该位置不得从旧远端回填
+	zeroStartSet  bool
 	closed        bool
 	asyncClose    bool
 	commitTimeout time.Duration
@@ -428,20 +442,32 @@ func (w *baiduRemoteWriter) SetReader(r mount.RemoteReader) {
 // SetPathProvider 注入 commit 时的动态远端路径解析器。
 // linked=false 表示 inode 已从目录树移除（unlink/父目录删除），按 POSIX
 // 语义丢弃未提交数据，禁止在原路径重建文件。
-func (w *baiduRemoteWriter) SetPathProvider(fn func() (string, bool)) {
+func (w *baiduRemoteWriter) SetPathProvider(fn func() (string, bool, func())) {
 	w.opMu.Lock()
 	w.pathFn = fn
 	w.opMu.Unlock()
 }
 
-// remotePathLocked 返回本次提交的目标路径。调用方必须持有 opMu。
-func (w *baiduRemoteWriter) remotePathLocked() (string, bool) {
+// ZeroStart 返回“不得从旧远端回填”的起始位置（最近一次 shrink / 成功提交点）。
+// 供 FUSE 写句柄读取路径在 commit 前正确补零。
+func (w *baiduRemoteWriter) ZeroStart() (int64, bool) {
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+	return w.zeroStart, w.zeroStartSet
+}
+
+// remotePathLocked 返回本次提交的目标路径与释放函数。调用方必须持有 opMu。
+// 释放函数在 commit 完成后调用，用于结束 rename 读锁。
+func (w *baiduRemoteWriter) remotePathLocked() (string, bool, func()) {
 	if w.pathFn != nil {
-		if p, linked := w.pathFn(); p != "" {
-			return p, linked
+		if p, linked, release := w.pathFn(); p != "" {
+			if release == nil {
+				release = func() {}
+			}
+			return p, linked, release
 		}
 	}
-	return w.path, true
+	return w.path, true, func() {}
 }
 
 // metaInvalidateAdapter 适配 func 到接口，避免循环依赖。
@@ -478,6 +504,11 @@ func (w *baiduRemoteWriter) SetTargetSize(size int64) {
 	defer w.opMu.Unlock()
 	if size >= 0 {
 		w.targetSize = size
+		// 首次 pin 远端版本：允许回填到旧文件大小；超过旧文件的部分补零。
+		if !w.zeroStartSet {
+			w.zeroStart = size
+			w.zeroStartSet = true
+		}
 	}
 }
 
@@ -499,6 +530,11 @@ func (w *baiduRemoteWriter) ensureGapLocked(ctx context.Context, off int64) erro
 		// 重新写大洞时必须补零，不能从旧远端版本回填已截掉的数据。
 		if end > w.targetSize {
 			end = w.targetSize
+		}
+		if !w.zeroStartSet {
+			end = 0
+		} else if end > w.zeroStart {
+			end = w.zeroStart
 		}
 		const chunk = 16 * 1024 * 1024
 		for pos := staging; pos < end; {
@@ -564,6 +600,11 @@ func (w *baiduRemoteWriter) Truncate(size int64) error {
 	// 增大目标时不要立刻用 0 扩展 staging：旧远端尾部必须由 ensureTailLocked
 	// 在 commit 时回填，超过旧文件的部分才补零。否则 truncate -s +N 会把
 	// 原有内容全部替换成 0。
+	if size < w.targetSize {
+		// POSIX：truncate 丢弃 >= size 的旧内容；之后即使再增大，也不得回填。
+		w.zeroStart = size
+		w.zeroStartSet = true
+	}
 	if size <= w.session.Size() || w.reader == nil {
 		if err := w.session.Truncate(size); err != nil {
 			return err
@@ -584,6 +625,8 @@ func (w *baiduRemoteWriter) Reset() error {
 		return err
 	}
 	w.targetSize = 0
+	w.zeroStart = 0
+	w.zeroStartSet = true
 	w.session.MarkDirty()
 	return nil
 }
@@ -604,6 +647,11 @@ func (w *baiduRemoteWriter) ensureTailLocked(ctx context.Context) error {
 	end := w.targetSize
 	if end > oldSize {
 		end = oldSize
+	}
+	if !w.zeroStartSet {
+		end = 0
+	} else if end > w.zeroStart {
+		end = w.zeroStart
 	}
 	const chunk = 16 * 1024 * 1024
 	for pos := staging; pos < end; {
@@ -665,7 +713,8 @@ func (w *baiduRemoteWriter) syncLocked(ctx context.Context, track bool) error {
 		endTrack := w.beginTrack(true)
 		defer endTrack()
 	}
-	remotePath, linked := w.remotePathLocked()
+	remotePath, linked, release := w.remotePathLocked()
+	defer release()
 	if !linked {
 		// 文件已被 unlink（或父目录被删除）：close 应丢弃未提交内容，
 		// 而不是在原路径重新创建它。
@@ -678,27 +727,30 @@ func (w *baiduRemoteWriter) syncLocked(ctx context.Context, track bool) error {
 	}
 	target := w.targetSize
 	if err := w.ensureTailLocked(ctx); err != nil {
-		w.recordFailure(target, err)
+		w.recordFailure(remotePath, target, err)
 		return err
 	}
 	if err := w.session.Sync(); err != nil {
 		err = fmt.Errorf("fsync staging: %w", err)
-		w.recordFailure(target, err)
+		w.recordFailure(remotePath, target, err)
 		return err
 	}
 	commitCtx, cancel := w.commitContext(ctx)
 	defer cancel()
 
 	if _, err := w.uploadSess.Upload(commitCtx, w.session.Path(), remotePath, target); err != nil {
-		w.recordFailure(target, err)
+		w.recordFailure(remotePath, target, err)
 		return err
 	}
 	w.session.ClearDirty()
+	// 提交后远端内容 = staging；后续再增长时不得从旧 pinned 版本回填。
+	w.zeroStart = target
+	w.zeroStartSet = true
 	if w.stagingMgr != nil {
 		// 成功的提交覆盖了此前的失败记录，避免 recover 重传旧 staging。
 		// rename 后路径已变化，旧路径的失败记录也要清理。
 		for _, p := range uniquePaths(w.path, remotePath) {
-			if rerr := RemoveFailedUpload(w.stagingMgr.CacheDir(), p); rerr != nil {
+			if rerr := RemoveFailedUploadKeeping(w.stagingMgr.CacheDir(), p, w.session.Path()); rerr != nil {
 				log.Printf("baiduRemoteWriter %s: 清理失败清单失败: %v", p, rerr)
 			}
 		}
@@ -709,11 +761,10 @@ func (w *baiduRemoteWriter) syncLocked(ctx context.Context, track bool) error {
 
 // recordFailure 把失败提交写入 manifest，供 bdfs recover 重传。
 // 记录的目标大小是逻辑大小；recover 必须校验本地 staging 长度，避免上传半截文件。
-func (w *baiduRemoteWriter) recordFailure(target int64, err error) {
+func (w *baiduRemoteWriter) recordFailure(remotePath string, target int64, err error) {
 	if w.stagingMgr == nil {
 		return
 	}
-	remotePath, _ := w.remotePathLocked()
 	if remotePath != w.path {
 		// rename 后旧路径的记录已失效，避免 recover 把内容传回旧名字。
 		if rerr := RemoveFailedUpload(w.stagingMgr.CacheDir(), w.path); rerr != nil {
