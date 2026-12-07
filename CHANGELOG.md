@@ -2,7 +2,24 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased] - 2026-10-20
+## [1.1.1] - 2026-12-07
+
+真实账号回归修复版（含 2026-12 全量审计整改后续修复）。
+
+### Fixed
+- 写入：修正上传 `rtype` 映射与 create `target_path`，避免新文件残留 0 字节原名并把内容写成 `(1)` 副本。
+- 权限：所有 inode 属性填充挂载用户 UID/GID，普通用户 `-enable-write` 不再 EACCES。
+- 写路径：修复 close→open 顺序打开 EBUSY、O_TRUNC 未作用于活跃 writer、truncate 缩容丢前缀。
+- rename：改用 PCS move API，修复 `errno=2` / I/O error。
+- Core PCS：补充 31066/31061/31045 errno 映射；下载器支持 CDN 直链 Range GET，修复 `-use-core-pcs` 读取失败。
+- df：解析 `/api/quota` 顶层 `total`/`used`，修复容量显示为 0。
+- 2026-12 审计整改：只读门禁、凭据移出 argv、SIGTERM 卸载、recover、缓存一致性、下载 200/206 校验等（见 `AUDIT-2026-12-06.md`）。
+
+### Testing
+- `go test ./... -race` 全绿；9 个包覆盖率均 ≥80%（合计 86.5%）。
+- 真实账号 e2e、非 root/root 挂载写入、rename、Core PCS 20MB 读写、df 均通过。
+
+## [1.1.0] - 2026-10-20
 
 2026-10 全量审计整改（详见 `AUDIT-2026-10-20.md` 与 `docs/TASKS-2026-10.md`）。
 
