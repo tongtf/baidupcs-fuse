@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>baidupcs-fuse 包依赖分层</title>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&family=Noto+Serif:ital@0;1&display=swap" rel="stylesheet">
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Geist','Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif;background:#f5f5f5;color:#2d3142;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:3rem 2rem}
+.frame{max-width:1200px;width:100%}
+.eyebrow{font-family:'Geist Mono','Menlo','Consolas',monospace;font-size:.66rem;font-weight:500;letter-spacing:.18em;text-transform:uppercase;color:#4f5d75;margin-bottom:.5rem}
+h1{font-family:'Instrument Serif','Noto Serif','Noto Serif SC',serif;font-size:clamp(1.5rem,2.4vw + .75rem,2rem);font-weight:400;letter-spacing:-.02em;line-height:1.15;color:#2d3142;margin-bottom:1.5rem}
+.diagram-container{width:100%;overflow-x:auto}
+svg{width:100%;min-width:960px;display:block}
+@media print{.diagram-container{overflow-x:visible}svg{min-width:0}}
+</style>
+</head>
+<body>
+<div class="frame">
+<p class="eyebrow">LAYER STACK</p>
+<h1>baidupcs-fuse 包依赖分层</h1>
+<div class="diagram-container">
+<svg viewBox="0 0 960 600" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="layers-title layers-desc">
+<title id="layers-title">baidupcs-fuse 包依赖分层</title>
+<desc id="layers-desc">从 CLI 到上游 SDK 的六层依赖关系，CloudFS 契约是稳定边界。</desc>
+<defs>
+<marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+<marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+<marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+</defs>
+<rect width="100%" height="100%" fill="#f5f5f5"/><line x1="120" y1="472" x2="120" y2="104" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/><text x="120" y="84" fill="#5a6580" font-size="8" font-family="'Geist Mono','Menlo','Consolas',monospace" font-weight="400" text-anchor="middle" letter-spacing="0.08">ABSTRACTION ↑</text><rect x="160" y="88" width="640" height="64" rx="4" fill="#ffffff" stroke="rgba(45,49,66,0.18)" stroke-width="1"/><rect x="176" y="104" width="36" height="16" rx="2" fill="transparent" stroke="rgba(45,49,66,0.18)" stroke-opacity="0.35" stroke-width="0.8"/><text x="194" y="115" fill="#5a6580" font-size="7" font-family="'Geist Mono','Menlo','Consolas',monospace" font-weight="500" text-anchor="middle" letter-spacing="0.08">L6</text><text x="252" y="116" fill="#2d3142" font-size="14" font-family="'Geist','Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif" font-weight="600" text-anchor="start">cmd/bdfs</text><text x="784" y="117" fill="#4f5d75" font-size="9" font-family="'Geist Mono','Menlo','Consolas',monospace" font-weight="400" text-anchor="end">CLI: mount / status / recover / refresh</text><rect x="160" y="160" width="640" height="64" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.18)" stroke-width="1"/><rect x="176" y="176" width="36" height="16" rx="2" fill="transparent" stroke="rgba(45,49,66,0.18)" stroke-opacity="0.35" stroke-width="0.8"/><text x="194" y="187" fill="#5a6580" font-size="7" font-family="'Geist Mono','Menlo','Consolas',monospace" font-weight="500" text-anchor="middle" letter-spacing="0.08">L5</text><text x="252" y="188" fill="#2d3142" font-size="14" font-family="'Geist','Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif" font-weight="600" text-anchor="start">fuse</text><text x="784" y="189" fill="#4f5d75" font-size="9" font-family="'Geist Mono','Menlo','Consolas',monospace" font-weight="400" text-anchor="end">go-fuse VFS · handles · errno</text><rect x="160" y="232" width="640" height="64" rx="4" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/><rect x="176" y="248" width="36" height="16" rx="2" fill="transparent" stroke="#bf4520" stroke-opacity="0.35" stroke-width="0.8"/><text x="194" y="259" fill="#bf4520" font-size="7" font-family="'Geist Mono','Menlo','Consolas',monospace" font-weight="500" text-anchor="middle" letter-spacing="0.08">L4</text><text x="252" y="260" fill="#2d3142" font-size="14" font-family="'Geist','Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif" font-weight="600" text-anchor="start">mount</text><text x="784" y="261" fill="#4f5d75" font-size="9" font-family="'Geist Mono','Menlo','Consolas',monospace" font-weight="400" text-anchor="end">CloudFS / RemoteReader / RemoteWriter</text><rect x="160" y="304" width="640" height="64" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.18)" stroke-width="1"/><rect x="176" y="320" width="36" height="16" rx="2" fill="transparent" stroke="rgba(45,49,66,0.18)" stroke-opacity="0.35" stroke-width="0.8"/><text x="194" y="331" fill="#5a6580" font-size="7" font-family="'Geist Mono','Menlo','Consolas',monospace" font-weight="500" text-anchor="middle" letter-spacing="0.08">L3</text><text x="252" y="332" fill="#2d3142" font-size="14" font-family="'Geist','Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif" font-weight="600" text-anchor="start">adapter</text><text x="784" y="333" fill="#4f5d75" font-size="9" font-family="'Geist Mono','Menlo','Consolas',monospace" font-weight="400" text-anchor="end">pan-api · staging · upload · dlink</text><rect x="160" y="376" width="640" height="64" rx="4" fill="#ffffff" stroke="rgba(45,49,66,0.18)" stroke-width="1"/><rect x="176" y="392" width="36" height="16" rx="2" fill="transparent" stroke="rgba(45,49,66,0.18)" stroke-opacity="0.35" stroke-width="0.8"/><text x="194" y="403" fill="#5a6580" font-size="7" font-family="'Geist Mono','Menlo','Consolas',monospace" font-weight="500" text-anchor="middle" letter-spacing="0.08">L2</text><text x="252" y="404" fill="#2d3142" font-size="14" font-family="'Geist','Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif" font-weight="600" text-anchor="start">adapter/pcscore</text><text x="784" y="405" fill="#4f5d75" font-size="9" font-family="'Geist Mono','Menlo','Consolas',monospace" font-weight="400" text-anchor="end">only import of BaiduPCS-Go</text><rect x="160" y="448" width="640" height="64" rx="4" fill="#f5f5f5" stroke="rgba(45,49,66,0.18)" stroke-width="1"/><rect x="176" y="464" width="36" height="16" rx="2" fill="transparent" stroke="rgba(45,49,66,0.18)" stroke-opacity="0.35" stroke-width="0.8"/><text x="194" y="475" fill="#5a6580" font-size="7" font-family="'Geist Mono','Menlo','Consolas',monospace" font-weight="500" text-anchor="middle" letter-spacing="0.08">L1</text><text x="252" y="476" fill="#2d3142" font-size="14" font-family="'Geist','Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif" font-weight="600" text-anchor="start">BaiduPCS-Go</text><text x="784" y="477" fill="#4f5d75" font-size="9" font-family="'Geist Mono','Menlo','Consolas',monospace" font-weight="400" text-anchor="end">upstream SDK / PCS API</text><text x="160" y="562" fill="#4f5d75" font-size="12" font-family="'Instrument Serif','Noto Serif','Noto Serif SC',serif" font-weight="400" text-anchor="start">cache / download / config 是 fuse 与 adapter 的并列运行时依赖</text>
+</svg>
+</div>
+</div>
+</body>
+</html>

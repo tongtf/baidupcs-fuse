@@ -1,7 +1,8 @@
 # 开发指南（Development Guide）
 
 本文件是 `baidupcs-fuse` 的**工程约定与实现事实源**，面向修改代码的人。产品用法见
-[`USAGE.md`](../USAGE.md)，设计背景见 [`design-v2.md`](design-v2.md) 与 [`adr/`](adr/)。
+[`USAGE.md`](../USAGE.md)，场景与参数配置见 [`CONFIGURATION.md`](CONFIGURATION.md)，
+设计背景见 [`design-v2.md`](design-v2.md) 与 [`adr/`](adr/)。
 
 > 目标：高效、稳定、可诊断。任何改动优先保证**不丢数据、不挂死、错误可见**，其次才是吞吐。
 
@@ -22,6 +23,66 @@ go vet ./...
 
 真实账号的挂载验证不属于单测：单测一律使用 `mount.MockCloudFS` / `adapter.MockPCSClient`，
 不得在 `go test ./...` 中访问网络。
+
+### 构建与依赖
+
+需要 Go 1.23+。首次构建会自动下载依赖（含 BaiduPCS-Go）：
+
+```bash
+cd baidupcs-fuse
+go build -o bdfs ./cmd/bdfs/
+go build -o parallelprobe ./cmd/parallelprobe/
+```
+
+`adapter/pcscore/pcscore.go` 需要 `github.com/qjfoidnh/BaiduPCS-Go/baidupcs` 的内部函数与错误码（ADR-0001）。本项目通过 go.mod 网络依赖解析 BaiduPCS-Go，无需本地源码副本：
+
+```go
+require github.com/qjfoidnh/BaiduPCS-Go v0.0.0-20260909034501-1b9131817aaf
+```
+
+该伪版本锁定上游 `1b91318` 提交，可复现构建。若无法访问公共代理：
+
+```bash
+export GOPROXY=https://goproxy.cn,direct
+```
+
+> BaiduPCS-Go 使用裸模块路径却发布 v4.x tag，部分 Go 版本/代理会拒绝按 `v4.0.2` 拉取；项目锁定其最新提交的伪版本以规避该问题。
+
+### 发布构建
+
+发布矩阵与 CI 一致：
+
+| OS | Arch |
+|---|---|
+| linux | amd64 / arm64 |
+| darwin | amd64 / arm64 |
+
+构建参数：
+
+```bash
+CGO_ENABLED=0 GOOS=<os> GOARCH=<arch> \
+  go build -trimpath -ldflags='-s -w -buildid=' -o bdfs ./cmd/bdfs/
+```
+
+发布包命名 `baidupcs-fuse-<version>-<os>-<arch>.tar.gz`，包含 `bdfs`、`parallelprobe`、README/USAGE/CHANGELOG/LICENSE/NOTICE、平台服务模板与 `BUILD-INFO.txt`；同时上传 `baidupcs-fuse-<version>-checksums.txt`。
+
+### 目录结构
+
+```
+baidupcs-fuse/
+├── cmd/bdfs/            # CLI 入口（mount / status / recover / refresh）
+├── cmd/parallelprobe/   # 下载/吞吐诊断工具
+├── mount/               # CloudFS 接口实现、inode 管理
+├── adapter/             # Baidu 适配层 + 上传/staging
+├── adapter/pcscore/     # 唯一 import BaiduPCS-Go 的包
+├── cache/               # 内存块 / 磁盘元数据 / 顺序读 streak
+├── download/            # 并发下载调度器 + 测速
+├── fuse/                # go-fuse/v2 filesystem 实现
+├── config/              # 挂载参数与默认值
+├── specs/               # 接口契约规范
+├── docs/                # 开发指南、设计、ADR、术语表
+└── systemd/ launchd/    # Linux / macOS 开机挂载服务模板
+```
 
 ### 目录职责
 
@@ -191,7 +252,26 @@ CI 必须包含 `./adapter/...`（写路径最危险的模块）。
 
 ## 6. 文档维护
 
+- `README.md` 面向使用者（下载/安装/使用/FAQ）；构建、测试、架构与实现约定放在本文件。
 - 行为变化：同步更新 ADR 与 `USAGE.md`；接口变化：更新 `specs/`。
 - 任务拆分与进度：`docs/TASKS-2026-10.md`。
 - 审计发现与验收证据：`AUDIT-2026-10-20.md`。
 - 不再维护“设计与实现相反”的描述；发现漂移先改文档或改代码，不能两边都留。
+
+---
+
+## 7. 架构与设计文档
+
+| 文档 | 内容 |
+|---|---|
+| [`design-v2.md`](design-v2.md) | 可执行设计方案（主参考） |
+| [`adr/`](adr/) | 架构决策记录（接口隔离、读路径、并发、写路径） |
+| [`../specs/cloudfs-api.md`](../specs/cloudfs-api.md) | `CloudFS` 接口契约 |
+| [`../specs/read-path.md`](../specs/read-path.md) | 读路径实现规范 |
+| [`../specs/2026-09-19-concurrent-rw-spec.md`](../specs/2026-09-19-concurrent-rw-spec.md) | 并发读写规格 |
+| [`diagrams/`](diagrams/) | 架构、包依赖、读写时序、流程图、状态机 SVG 图例 |
+| [`context-glossary.md`](context-glossary.md) | 领域术语表 |
+
+## 8. 关于「独立性」
+
+当前通过 go.mod 网络依赖解析 BaiduPCS-Go：发布仓库单仓库、无本地源码副本，`require` 锁定上游提交以保证可复现。这是「零外部源码」与「随上游更新」之间的折中。若需完全脱离 `qjfoidnh/BaiduPCS-Go`（连模块代理都不依赖），可将 `adapter/pcscore` 改写为自包含 HTTP 实现，直接调用 PCS/pan-api。
