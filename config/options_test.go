@@ -1,7 +1,9 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -76,5 +78,28 @@ func TestDefaultOptions(t *testing.T) {
 	}
 	if opts.AccountKey != "" || opts.BDUSS != "" {
 		t.Errorf("credentials should default empty: key=%q bduss=%q", opts.AccountKey, opts.BDUSS)
+	}
+}
+
+// 目的：取不到用户主目录时必须回退到临时目录，避免 CacheDir 变成相对路径
+// 或空值（CI 中 HOME 缺失、容器内以非登录用户运行时均可能触发）。
+func TestDefaultOptionsHomeFallback(t *testing.T) {
+	// os.UserHomeDir 在 Unix 上读 $HOME，在 Windows 上读 %USERPROFILE%。
+	var homeEnv string
+	if runtime.GOOS == "windows" {
+		homeEnv = "USERPROFILE"
+	} else {
+		homeEnv = "HOME"
+	}
+	// 置空而非 Unsetenv，覆盖实现里 err != nil || home == "" 的两种判断。
+	t.Setenv(homeEnv, "")
+
+	opts := DefaultOptions()
+	want := filepath.Join(os.TempDir(), ".cache", "baidupcs-fuse")
+	if opts.CacheDir != want {
+		t.Errorf("CacheDir = %q, want temp fallback %q", opts.CacheDir, want)
+	}
+	if !filepath.IsAbs(opts.CacheDir) {
+		t.Errorf("CacheDir = %q, want absolute path", opts.CacheDir)
 	}
 }
