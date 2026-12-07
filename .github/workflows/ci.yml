@@ -30,20 +30,21 @@ jobs:
             go: 'stable'
 
     steps:
-      # Action 固定到完整 commit SHA（2026-12-07 通过 GitHub API 解析 v4/v5 tag 得到），
-      # 避免 tag 被移动导致供应链风险；升级时同步更新注释。
+      # Action 固定到完整 commit SHA（2026-12-07 通过 GitHub API 解析 v7/v6 tag 得到），
+      # 均为 node24 runtime，避免 Node 20 弃用警告；避免 tag 被移动导致供应链风险，
+      # 升级时同步更新注释。
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (releases-v4 backport, 2026-07-16)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (2026-07-20)
         timeout-minutes: 5
 
       - name: Setup Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0 (2026-11-17)
         timeout-minutes: 10
         with:
           go-version: ${{ matrix.go }}
 
       - name: Cache modules
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (2026-06-26)
         timeout-minutes: 5
         with:
           # Linux 用 ~/.cache/go-build，macOS 用 ~/Library/Caches/go-build
