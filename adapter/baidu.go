@@ -822,7 +822,7 @@ func (w *baiduRemoteWriter) Close(ctx context.Context) error {
 				w.failLocked()
 				return
 			}
-			w.stagingMgr.CloseAndRemove(w.path)
+			w.stagingMgr.RemoveSession(w.session)
 			w.closeReaderLocked()
 		}()
 		return nil
@@ -839,7 +839,7 @@ func (w *baiduRemoteWriter) finishLocked(ctx context.Context, track bool) error 
 		w.failLocked()
 		return err
 	}
-	w.stagingMgr.CloseAndRemove(w.path)
+	w.stagingMgr.RemoveSession(w.session)
 	w.closeReaderLocked()
 	return nil
 }
@@ -847,8 +847,16 @@ func (w *baiduRemoteWriter) finishLocked(ctx context.Context, track bool) error 
 // failLocked 保留 staging 文件供 recover，同时释放 session 占位与 reader。
 func (w *baiduRemoteWriter) failLocked() {
 	_, _ = w.session.Close()
-	w.stagingMgr.ClearSession(w.path)
+	w.stagingMgr.Detach(w.session)
 	w.closeReaderLocked()
+}
+
+// DetachStaging 在 close 触发的 Flush 成功提交后调用：释放同路径的 staging 占位，
+// 使紧随其后的 reopen 不会拿到 ErrStagingBusy。文件仍由本 writer 的 Close 清理。
+func (w *baiduRemoteWriter) DetachStaging() {
+	if w.stagingMgr != nil {
+		w.stagingMgr.Detach(w.session)
+	}
 }
 
 func (w *baiduRemoteWriter) closeReaderLocked() {

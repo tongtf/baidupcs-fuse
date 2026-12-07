@@ -355,10 +355,32 @@ func (s *Scheduler) doFetchCurl(ctx context.Context, dlink string, off, end, len
 		log.Printf("doFetchCurl: requestID=%s range=%d-%d length=%d", requestID, off, end, length)
 	}
 
-	// 第一步：从 PCS 获取 CDN URL（带 BDUSS cookie 认证）。
-	// -D - 输出响应头（供解析 Location），-w 输出最终 HTTP 状态码（供语义化错误映射）。
+	// 第一步：对 dlink 直接发 Range GET。
+	// - Pan API 的 PCS dlink 会 302 到 CDN（Location）；
+	// - Core PCS locatedownload 返回的是 CDN 直链，会直接 200/206 返回数据。
+	// 两种都要支持：body 写临时文件（不回显二进制），响应头 + -w 元数据走 stdout。
 	// Cookie 等敏感 header 通过 `--config -` 从 stdin 传入，避免出现在 ps 可见的 argv（B-03）。
-	getArgs := []string{"-sS", "--max-time", "10", "-o", "/dev/null", "-D", "-", "-w", "\nHTTP_CODE %{http_code}"}
+	curlTimeoutSec := int(s.curlTimeout.Seconds())
+	if curlTimeoutSec < 10 {
+		curlTimeoutSec = 10
+	}
+	bodyFile, bodyErr := os.CreateTemp("", "bdfs-curl-body-*")
+	if bodyErr != nil {
+		return nil, fmt.Errorf("create curl body temp file: %w", bodyErr)
+	}
+	bodyPath := bodyFile.Name()
+	_ = bodyFile.Close()
+	defer os.Remove(bodyPath)
+
+	rangeHeader := fmt.Sprintf("bytes=%d-%d", off, end)
+	getArgs := []string{"-sS", "--max-time", fmt.Sprintf("%d", curlTimeoutSec),
+		"--http1.1",
+		"-H", "Connection: close",
+		"-H", "User-Agent: pan.baidu.com",
+		"-H", "Range: " + rangeHeader,
+		"-o", bodyPath,
+		"-D", "-",
+		"-w", "\nHTTP_CODE %{http_code} %{size_download}"}
 	headerConfig := curlHeaderConfig(s.extraHeaders)
 	if headerConfig != "" {
 		getArgs = append(getArgs, "--config", "-")
@@ -374,13 +396,14 @@ func (s *Scheduler) doFetchCurl(ctx context.Context, dlink string, off, end, len
 	out, err := cmd.Output()
 	s.untrackCmd(cmd)
 	if err != nil {
-		return nil, fmt.Errorf("curl get CDN URL failed: %w", err)
+		return nil, fmt.Errorf("curl range request failed: %w", err)
 	}
 
 	// 解析响应头中的 Location（CDN redirect）与 HTTP 状态码（语义化错误映射）。
 	// 状态码优先取 -w 标记，兜底取响应头首行 "HTTP/1.1 4xx"。
 	cdnURL := ""
 	statusCode := ""
+	downloaded := ""
 	for _, line := range strings.Split(string(out), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "HTTP/") {
@@ -393,6 +416,9 @@ func (s *Scheduler) doFetchCurl(ctx context.Context, dlink string, off, end, len
 			fields := strings.Fields(trimmed)
 			if len(fields) >= 2 {
 				statusCode = fields[1]
+			}
+			if len(fields) >= 3 {
+				downloaded = fields[2]
 			}
 			continue
 		}
@@ -410,21 +436,28 @@ func (s *Scheduler) doFetchCurl(ctx context.Context, dlink string, off, end, len
 	}
 
 	if cdnURL == "" {
-		return nil, fmt.Errorf("no Location header in PCS response (http %s)", statusCode)
+		// 没有 Location：Core locatedownload 等直链会直接返回 200/206 数据。
+		// 只有 200/206 才接受；其它状态不能当文件内容返回。
+		if statusCode != "200" && statusCode != "206" {
+			return nil, fmt.Errorf("no Location header in PCS response (http %s)", statusCode)
+		}
+		data, rerr := os.ReadFile(bodyPath)
+		if rerr != nil {
+			return nil, fmt.Errorf("read direct body: %w", rerr)
+		}
+		if downloaded != "" && downloaded != fmt.Sprintf("%d", len(data)) {
+			return nil, ErrShortRead
+		}
+		return s.validateRangeResponse(out, data, statusCode, off, end, length)
 	}
 	// CDN URL 来自远端响应头，必须限制协议并拒绝以 '-' 开头的值（B-26）。
 	if err := validateHTTPURL(cdnURL); err != nil {
 		return nil, err
 	}
 
-	// 第二步：从 CDN 下载数据。CDN 防盗链要求 User-Agent=pan.baidu.com（缺则 403/31326）且必须 Connection: close
-	// （keep-alive 连接会被 CDN 拒绝），--http1.1 确保 HTTPS 上 Connection: close 生效。
+	// 第二步：从 CDN 下载数据（仅 PCS 302 场景）。CDN 防盗链要求 User-Agent=pan.baidu.com
+	// 且必须 Connection: close（keep-alive 连接会被 CDN 拒绝），--http1.1 确保 HTTPS 生效。
 	// 响应头写入 0600 临时文件（-D <file>），body 保持纯净，便于校验 206 的 Content-Range（B-27）。
-	rangeHeader := fmt.Sprintf("bytes=%d-%d", off, end)
-	curlTimeoutSec := int(s.curlTimeout.Seconds())
-	if curlTimeoutSec < 10 {
-		curlTimeoutSec = 10
-	}
 	hdrFile, hdrErr := os.CreateTemp("", "bdfs-curl-hdr-*")
 	if hdrErr != nil {
 		return nil, fmt.Errorf("create curl header temp file: %w", hdrErr)
@@ -473,7 +506,7 @@ func (s *Scheduler) doFetchCurl(ctx context.Context, dlink string, off, end, len
 	// curl -w 在 body 末尾追加一行元数据；先剥离再判断 HTTP 状态与长度。
 	raw := stdout.Bytes()
 	metaIdx := bytes.LastIndex(raw, []byte("\nBDFS_META "))
-	var status, downloaded string
+	var status string
 	data := raw
 	if metaIdx >= 0 {
 		meta := strings.Fields(string(raw[metaIdx+1:]))
@@ -498,6 +531,11 @@ func (s *Scheduler) doFetchCurl(ctx context.Context, dlink string, off, end, len
 	if downloaded != "" && downloaded != fmt.Sprintf("%d", len(data)) {
 		return nil, ErrShortRead
 	}
+	return s.validateRangeResponse(headerBytes, data, status, off, end, length)
+}
+
+// validateRangeResponse 统一校验 206/200 区间响应，避免 PCS 302 与直链两条路径语义漂移。
+func (s *Scheduler) validateRangeResponse(headerBytes []byte, data []byte, status string, off, end, length int64) ([]byte, error) {
 	switch status {
 	case "206":
 		// 正常区间响应：校验 Content-Range 起止，防止 CDN 误缓存导致读错区间（B-27）。
@@ -528,7 +566,7 @@ func (s *Scheduler) doFetchCurl(ctx context.Context, dlink string, off, end, len
 			data = append([]byte(nil), data[:length]...)
 		}
 	default:
-		return nil, fmt.Errorf("curl CDN unexpected HTTP status %q for range %s", status, rangeHeader)
+		return nil, fmt.Errorf("curl CDN unexpected HTTP status %q for range bytes=%d-%d", status, off, end)
 	}
 	if int64(len(data)) != length {
 		return nil, ErrShortRead

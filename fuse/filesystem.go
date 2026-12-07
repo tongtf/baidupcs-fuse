@@ -86,12 +86,17 @@ type baiduFSContext struct {
 	sched      *download.Scheduler
 	bfs        *adapter.BaiduCloudFS // 依赖注入入口（仅 Mount 时 type-assert）
 	blockGroup singleflight.Group
-	fetchCtx   context.Context // 共享回源上下文：调用者取消不应取消其他等待者
-	quota      *quotaCache     // 配额缓存（Statfs 用）
-	refreshMu  sync.Mutex      // 保护后台目录刷新不并发执行
-	rootInode  *gofuse.Inode   // 根 inode，用于按内核目录树解析 rename 后的动态路径
-	rootRemote string          // 远端根路径
-	renameMu   sync.RWMutex    // rename 与 commit 路径解析/上传互斥
+	fetchCtx   context.Context          // 共享回源上下文：调用者取消不应取消其他等待者
+	quota      *quotaCache              // 配额缓存（Statfs 用）
+	refreshMu  sync.Mutex               // 保护后台目录刷新不并发执行
+	rootInode  *gofuse.Inode            // 根 inode，用于按内核目录树解析 rename 后的动态路径
+	rootRemote string                   // 远端根路径
+	renameMu   sync.RWMutex             // rename 与 commit 路径解析/上传互斥
+	uid        uint32                   // 挂载用户 UID（所有 inode 属性使用它，避免非 root 用户被内核 EACCES）
+	gid        uint32                   // 挂载用户 GID
+	pathMu     sync.Mutex               // 保护 pathBusy/pathIdle
+	pathBusy   map[string]int           // 正在 Flush/Release 提交的远端路径计数
+	pathIdle   map[string]chan struct{} // pathBusy 归零时关闭
 	// 下载/上传追踪回调（可选，由 Mount 注入）
 	onTrackDownload func(path string, bytes int64)
 	onTrackUpload   func(path string, bytes int64)
@@ -161,6 +166,8 @@ func newContext(opts config.MountOptions, cloudFS mount.CloudFS) *baiduFSContext
 		opts:     opts,
 		cloudFS:  cloudFS,
 		fetchCtx: context.Background(),
+		uid:      uint32(os.Geteuid()),
+		gid:      uint32(os.Getegid()),
 		meta:     cache.NewMetadataCache(opts.AccountKey, opts.MetadataTTL, opts.DirTTL, 5*time.Second),
 		blocks:   cache.NewBlockCache(opts.AccountKey, opts.BlockCacheSize, opts.ReadBlockSize),
 		disk:     cache.NewDiskCache(opts.CacheDir, opts.DiskCacheSize),
@@ -676,6 +683,7 @@ func (n *BaiduFS) Getattr(ctx context.Context, f gofuse.FileHandle, out *fuse.At
 	out.Attr.Mode = syscall.S_IFDIR | 0755
 	out.Attr.Nlink = 2
 	out.Attr.Size = 4096
+	n.fs.fillOwner(&out.Attr)
 	out.AttrValid = uint64(n.fs.opts.DirTTL / time.Second)
 	return 0
 }
@@ -695,7 +703,9 @@ func (n *BaiduFS) Unlink(ctx context.Context, name string) syscall.Errno {
 
 // Rmdir 删除根目录下的空目录。
 func (n *BaiduFS) Rmdir(ctx context.Context, name string) syscall.Errno {
-	if n.GetChild(name) != nil {
+	// 注意：GetChild(name) 返回的是待删除目录本身，非空判断必须看它自己的 children。
+	// 旧实现把“目录 inode 存在”当成“非空”，导致新建空目录永远 rmdir 失败。
+	if child := n.GetChild(name); child != nil && len(child.Children()) > 0 {
 		return syscall.ENOTEMPTY
 	}
 	return n.fs.removePath(ctx, n.childPath(name), true)
@@ -777,6 +787,7 @@ func (n *dirNode) Getattr(ctx context.Context, f gofuse.FileHandle, out *fuse.At
 	out.Attr.Nlink = 2
 	out.Attr.Size = 4096
 	out.Attr.Mtime = uint64(time.Now().Unix())
+	n.fs.fillOwner(&out.Attr)
 	out.AttrValid = uint64(n.fs.opts.DirTTL / time.Second)
 	return 0
 }
@@ -950,7 +961,7 @@ func (n *dirNode) Unlink(ctx context.Context, name string) syscall.Errno {
 
 // Rmdir 删除空目录。
 func (n *dirNode) Rmdir(ctx context.Context, name string) syscall.Errno {
-	if n.GetChild(name) != nil {
+	if child := n.GetChild(name); child != nil && len(child.Children()) > 0 {
 		return syscall.ENOTEMPTY
 	}
 	return n.fs.removePath(ctx, joinPath(n.remotePath(), name), true)
@@ -981,8 +992,8 @@ type fileNode struct {
 	// 并发写保护：跟踪活跃写 handle（同文件多 fd 写 → EBUSY）
 	writers     map[*writeFileHandle]struct{}
 	opening     bool
-	closing     int           // Release 已移除 writer、commit 尚未完成的句柄数
-	idle        chan struct{} // closing 归零时关闭，供新 open 等待
+	busy        int           // Flush/Release 正在提交的句柄数
+	idle        chan struct{} // busy 归零时关闭，供新 open 等待
 	writersMu   sync.Mutex
 	prefetching atomic.Bool
 	statMu      sync.Mutex
@@ -1009,6 +1020,16 @@ func (n *fileNode) hasActiveWriter() bool {
 	n.writersMu.Lock()
 	defer n.writersMu.Unlock()
 	return n.opening || len(n.writers) > 0
+}
+
+// activeWriter 返回当前写句柄（同 inode 最多一个）。
+func (n *fileNode) activeWriter() *writeFileHandle {
+	n.writersMu.Lock()
+	defer n.writersMu.Unlock()
+	for wh := range n.writers {
+		return wh
+	}
+	return nil
 }
 
 func (n *fileNode) setSize(size int64) {
@@ -1078,6 +1099,7 @@ func (n *fileNode) Getattr(ctx context.Context, f gofuse.FileHandle, out *fuse.A
 	out.Attr.Mtime = uint64(mtime)
 	out.Attr.Mode = syscall.S_IFREG | mode
 	out.Attr.Nlink = 1
+	n.fs.fillOwner(&out.Attr)
 	out.AttrValid = uint64(n.fs.opts.MetadataTTL / time.Second)
 	return 0
 }
@@ -1122,6 +1144,11 @@ func (n *fileNode) openAt(ctx context.Context, path string, flags uint32) (handl
 		if !n.fs.opts.EnableWrite {
 			return nil, 0, syscall.EROFS
 		}
+		// 同路径可能正由另一个 inode 的 Flush/Release 提交；先等它完成，
+		// 否则 StagingManager 会返回 ErrStagingBusy（跨 inode 不可见）。
+		if err := n.fs.waitPathIdle(ctx, path); err != nil {
+			return nil, 0, mount.BaiduErrorToErrno(err)
+		}
 
 		// 锁只保护 writers map 与 opening 占位，绝不跨网络调用。
 		for {
@@ -1129,11 +1156,17 @@ func (n *fileNode) openAt(ctx context.Context, path string, flags uint32) (handl
 			if n.writers == nil {
 				n.writers = make(map[*writeFileHandle]struct{})
 			}
-			if n.opening || len(n.writers) > 0 {
+			if n.opening {
 				n.writersMu.Unlock()
 				return nil, 0, syscall.EBUSY
 			}
-			if n.closing > 0 && n.idle != nil {
+			// 有活跃 writer 但都不在 Flush/Release：真正的并发写，保持 EBUSY。
+			if len(n.writers) > 0 && n.busy == 0 {
+				n.writersMu.Unlock()
+				return nil, 0, syscall.EBUSY
+			}
+			// Flush/Release 正在 commit：排队等待，避免顺序 close→open 撞 EBUSY。
+			if n.busy > 0 && n.idle != nil {
 				idle := n.idle
 				n.writersMu.Unlock()
 				select {
@@ -1561,11 +1594,11 @@ func (n *fileNode) Release(ctx context.Context, f gofuse.FileHandle) syscall.Err
 			_ = h.reader.Close()
 		}
 	case *writeFileHandle:
-		// 先把 writer 从活跃集合移到 closing：新 open 等待 commit 完成，
+		// 先把 writer 从活跃集合移出并标记 busy：新 open 等待 commit 完成，
 		// 而不是立刻拿到 EBUSY。
 		n.writersMu.Lock()
 		delete(n.writers, h)
-		n.closing++
+		n.busy++
 		if n.idle == nil {
 			n.idle = make(chan struct{})
 		}
@@ -1573,8 +1606,8 @@ func (n *fileNode) Release(ctx context.Context, f gofuse.FileHandle) syscall.Err
 		n.writersMu.Unlock()
 		defer func() {
 			n.writersMu.Lock()
-			n.closing--
-			if n.closing == 0 && idle != nil {
+			n.busy--
+			if n.busy == 0 && idle != nil {
 				close(idle)
 				n.idle = nil
 			}
@@ -1582,6 +1615,8 @@ func (n *fileNode) Release(ctx context.Context, f gofuse.FileHandle) syscall.Err
 		}()
 
 		if h.writer != nil {
+			endPath := n.fs.beginPathCommit(n.remotePath())
+			defer endPath()
 			// writer 拥有 reader 生命周期；Release 不再对 h.reader 二次 Close。
 			if err := h.writer.Close(ctx); err != nil {
 				log.Printf("Release %s: commit failed: %v", n.remotePath(), err)
@@ -1597,7 +1632,13 @@ func (n *fileNode) Setattr(ctx context.Context, f gofuse.FileHandle, in *fuse.Se
 	// 处理 truncate
 	if in.Valid&(fuse.FATTR_SIZE) != 0 {
 		newSize := int64(in.Size)
-		if wh, ok := f.(*writeFileHandle); ok && wh != nil && wh.writer != nil {
+		wh, _ := f.(*writeFileHandle)
+		if f == nil {
+			// 内核的 open(O_TRUNC) 可能先 Open 再发一个无 handle 的 Setattr(size=0)；
+			// 必须把截断作用到刚打开的活跃 writer，不能另起一次性 writer 并发提交。
+			wh = n.activeWriter()
+		}
+		if wh != nil && wh.writer != nil {
 			if newSize != wh.writer.TargetSize() {
 				if err := wh.writer.Truncate(newSize); err != nil {
 					return mount.BaiduErrorToErrno(err)
@@ -1660,6 +1701,7 @@ func (n *fileNode) Setattr(ctx context.Context, f gofuse.FileHandle, in *fuse.Se
 	out.Attr.Mtime = uint64(mtime)
 	out.Attr.Mode = syscall.S_IFREG | mode
 	out.Attr.Nlink = 1
+	n.fs.fillOwner(&out.Attr)
 	return 0
 }
 
@@ -1710,8 +1752,35 @@ func (n *fileNode) Flush(ctx context.Context, f gofuse.FileHandle) syscall.Errno
 	if !w.Dirty() {
 		return 0
 	}
+	// 跨 inode 的同一路径 open 也要等待本次 commit。
+	endPath := n.fs.beginPathCommit(n.remotePath())
+	defer endPath()
+	// Flush 在 close(2) 时触发，上传可能持续数秒；提前把 handle 移出 writers 并
+	// 标记 busy，使紧随其后的 open 等待而不是拿到 EBUSY（FIX-13）。
+	n.writersMu.Lock()
+	delete(n.writers, wh)
+	n.busy++
+	if n.idle == nil {
+		n.idle = make(chan struct{})
+	}
+	idle := n.idle
+	n.writersMu.Unlock()
+	defer func() {
+		n.writersMu.Lock()
+		n.busy--
+		if n.busy == 0 && idle != nil {
+			close(idle)
+			n.idle = nil
+		}
+		n.writersMu.Unlock()
+	}()
 	if err := w.Sync(ctx); err != nil {
 		return mount.BaiduErrorToErrno(err)
+	}
+	// 提交成功后释放 staging 占位；否则 commit/Release 完成前顺序 reopen 会
+	// 被 StagingManager 判为 ErrStagingBusy（EBUSY）。
+	if d, ok := w.(interface{ DetachStaging() }); ok {
+		d.DetachStaging()
 	}
 	return 0
 }
@@ -1812,7 +1881,7 @@ func (fs *baiduFSContext) makeChild(ctx context.Context, parent *gofuse.Inode, c
 		ops = &fileNode{fs: fs, path: childPath, entry: entry, entryAt: time.Now()}
 	}
 	child := parent.NewInode(ctx, ops, stableAttr(entry))
-	setEntryOut(out, child, entry)
+	fs.setEntryOut(out, child, entry)
 	return child
 }
 
@@ -1869,7 +1938,7 @@ func (fs *baiduFSContext) mkdirChild(ctx context.Context, parent *gofuse.Inode, 
 	fs.meta.Set(childPath, entry)
 	fs.meta.InvalidateParent(childPath)
 	child := parent.NewInode(ctx, &dirNode{fs: fs, path: childPath}, stableAttr(entry))
-	setEntryOut(out, child, entry)
+	fs.setEntryOut(out, child, entry)
 	return child, 0
 }
 
@@ -1929,7 +1998,7 @@ func (fs *baiduFSContext) createFile(ctx context.Context, parent *gofuse.Inode, 
 		if wh, ok := h.(*writeFileHandle); ok && wh != nil {
 			attachWriterPathProvider(wh.writer, node)
 		}
-		setEntryOutFile(out, child, entry)
+		fs.setEntryOutFile(out, child, entry)
 		return child, h, 0, 0
 	}
 	if err != nil && !os.IsNotExist(err) {
@@ -1948,7 +2017,7 @@ func (fs *baiduFSContext) createFile(ctx context.Context, parent *gofuse.Inode, 
 	}
 	node := &fileNode{fs: fs, path: childPath, entry: entry, entryAt: time.Now()}
 	child := parent.NewInode(ctx, node, stableAttr(entry))
-	setEntryOutFile(out, child, entry)
+	fs.setEntryOutFile(out, child, entry)
 	fs.meta.Set(childPath, cloneEntry(entry))
 	fs.meta.InvalidateParent(childPath)
 
@@ -1993,7 +2062,7 @@ func (fs *baiduFSContext) mknodFile(ctx context.Context, parent *gofuse.Inode, p
 	}
 	node := &fileNode{fs: fs, path: childPath, entry: entry, entryAt: time.Now()}
 	child := parent.NewInode(ctx, node, stableAttr(entry))
-	setEntryOutFile(out, child, entry)
+	fs.setEntryOutFile(out, child, entry)
 	fs.meta.Set(childPath, cloneEntry(entry))
 	fs.meta.InvalidateParent(childPath)
 	return child, 0
@@ -2092,7 +2161,7 @@ func (n *BaiduFS) childPath(name string) string {
 	return n.rootPath + "/" + name
 }
 
-func setEntryOut(out *fuse.EntryOut, child *gofuse.Inode, entry *mount.RemoteEntry) {
+func (fs *baiduFSContext) setEntryOut(out *fuse.EntryOut, child *gofuse.Inode, entry *mount.RemoteEntry) {
 	out.Attr.Ino = child.StableAttr().Ino
 	if entry.IsDir {
 		mode := entry.Mode & 07777
@@ -2112,9 +2181,10 @@ func setEntryOut(out *fuse.EntryOut, child *gofuse.Inode, entry *mount.RemoteEnt
 		out.Attr.Mtime = uint64(entry.MtimeSec)
 		out.Attr.Nlink = 1
 	}
+	fs.fillOwner(&out.Attr)
 }
 
-func setEntryOutFile(out *fuse.EntryOut, child *gofuse.Inode, entry *mount.RemoteEntry) {
+func (fs *baiduFSContext) setEntryOutFile(out *fuse.EntryOut, child *gofuse.Inode, entry *mount.RemoteEntry) {
 	out.Attr.Ino = child.StableAttr().Ino
 	mode := entry.Mode & 07777
 	if mode == 0 {
@@ -2124,6 +2194,59 @@ func setEntryOutFile(out *fuse.EntryOut, child *gofuse.Inode, entry *mount.Remot
 	out.Attr.Size = uint64(entry.Size)
 	out.Attr.Mtime = uint64(entry.MtimeSec)
 	out.Attr.Nlink = 1
+	fs.fillOwner(&out.Attr)
+}
+
+// fillOwner 统一填充挂载用户 UID/GID。缺省 0:0 会让非 root 用户的
+// mkdir/create/write 在内核权限检查阶段直接 EACCES（即使 ro 门禁本应返回 EROFS）。
+func (fs *baiduFSContext) fillOwner(attr *fuse.Attr) {
+	attr.Uid = fs.uid
+	attr.Gid = fs.gid
+}
+
+// beginPathCommit 标记某远端路径正在 Flush/Release 提交，返回结束函数。
+// 新 open 必须等待同一路径 commit 完成，避免跨 inode 的 StagingManager.ErrStagingBusy。
+func (fs *baiduFSContext) beginPathCommit(path string) func() {
+	fs.pathMu.Lock()
+	if fs.pathBusy == nil {
+		fs.pathBusy = make(map[string]int)
+		fs.pathIdle = make(map[string]chan struct{})
+	}
+	fs.pathBusy[path]++
+	idle := fs.pathIdle[path]
+	if idle == nil {
+		idle = make(chan struct{})
+		fs.pathIdle[path] = idle
+	}
+	fs.pathMu.Unlock()
+	return func() {
+		fs.pathMu.Lock()
+		fs.pathBusy[path]--
+		if fs.pathBusy[path] == 0 {
+			close(idle)
+			delete(fs.pathIdle, path)
+			delete(fs.pathBusy, path)
+		}
+		fs.pathMu.Unlock()
+	}
+}
+
+// waitPathIdle 等待同路径的 Flush/Release 提交完成。
+func (fs *baiduFSContext) waitPathIdle(ctx context.Context, path string) error {
+	for {
+		fs.pathMu.Lock()
+		busy := fs.pathBusy[path]
+		idle := fs.pathIdle[path]
+		fs.pathMu.Unlock()
+		if busy == 0 || idle == nil {
+			return nil
+		}
+		select {
+		case <-idle:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // isSubpath 判断 child 是否位于 parent 目录内部（parent 不是 child 本身）。

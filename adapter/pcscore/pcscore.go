@@ -300,12 +300,12 @@ func (c *coreLibrary) UpdateStoken(newToken string) {
 // toError 将 pcserror.Error 转为 Go 标准 error。
 // 百度 errno → Go error 映射（对齐 BaiduErrorToErrno）：
 //
-//	-6  → os.ErrPermission  (BDUSS/STOKEN 无效或过期)
-//	-7  → os.ErrPermission  (权限不足)
-//	-8  → os.ErrExist       (目标已存在)
-//	-9  → os.ErrNotExist    (文件不存在)
-//	-10 → os.ErrNotExist    (文件已删除)
-//	-11 → os.ErrExist       (目标已存在)
+//	-6 / 31045 → os.ErrPermission  (BDUSS/STOKEN 无效、过期或用户不存在)
+//	-7         → os.ErrPermission  (权限不足)
+//	-8 / 31061 → os.ErrExist       (目标已存在)
+//	-9 / 31066 → os.ErrNotExist    (文件不存在)
+//	-10        → os.ErrNotExist    (文件已删除)
+//	-11        → os.ErrExist       (目标已存在)
 func toError(pcsErr pcserror.Error) error {
 	if pcsErr == nil {
 		return nil
@@ -317,11 +317,11 @@ func toError(pcsErr pcserror.Error) error {
 	}
 
 	switch {
-	case errCode == -6 || errCode == -7 || errCode == -12 || errCode == -14:
+	case errCode == -6 || errCode == -7 || errCode == -12 || errCode == -14 || errCode == 31045:
 		return os.ErrPermission
-	case errCode == -9 || errCode == -10:
+	case errCode == -9 || errCode == -10 || errCode == 31066:
 		return os.ErrNotExist
-	case errCode == -8 || errCode == -11:
+	case errCode == -8 || errCode == -11 || errCode == 31061:
 		return os.ErrExist
 	case strings.Contains(errMsg, "Permission"):
 		return os.ErrPermission

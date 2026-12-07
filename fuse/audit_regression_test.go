@@ -2,6 +2,7 @@ package fuse
 
 import (
 	"context"
+	"os"
 	"sync"
 	"syscall"
 	"testing"
@@ -127,6 +128,54 @@ func TestRmdirLocalChildReturnsENOTEMPTY(t *testing.T) {
 
 	if errno := root.Rmdir(context.Background(), "d"); errno != syscall.ENOTEMPTY {
 		t.Errorf("rmdir errno=%v, want ENOTEMPTY", errno)
+	}
+}
+
+// 目的：已 lookup 但为空的目录必须能删除；旧实现把“目录 inode 存在”误判为 ENOTEMPTY。
+func TestRmdirEmptyLocalDirSucceeds(t *testing.T) {
+	cloud := newMockFS()
+	cloud.addDir("/d", nil)
+	root, ctx := newHandlerFSContext(t, cloud)
+	attachDir(t, ctx, root.EmbeddedInode(), "d", "/d")
+
+	if errno := root.Rmdir(context.Background(), "d"); errno != 0 {
+		t.Fatalf("rmdir empty looked-up dir errno=%v, want 0", errno)
+	}
+}
+
+// 目的：所有 inode 属性必须使用挂载用户 UID/GID，否则非 root 用户会因 0:0 被内核拒绝写操作。
+func TestGetattrAndLookupUseMountOwner(t *testing.T) {
+	cloud := newMockFS()
+	cloud.addFile("/f.txt", 1)
+	root, ctx := newHandlerFSContext(t, cloud)
+	wantUID := uint32(os.Geteuid())
+	wantGID := uint32(os.Getegid())
+
+	var rootAttr fuse.AttrOut
+	if errno := root.Getattr(context.Background(), nil, &rootAttr); errno != 0 {
+		t.Fatalf("root.Getattr errno=%v", errno)
+	}
+	if rootAttr.Attr.Uid != wantUID || rootAttr.Attr.Gid != wantGID {
+		t.Fatalf("root owner=%d:%d, want %d:%d", rootAttr.Attr.Uid, rootAttr.Attr.Gid, wantUID, wantGID)
+	}
+
+	var entry fuse.EntryOut
+	if _, errno := root.Lookup(context.Background(), "f.txt", &entry); errno != 0 {
+		t.Fatalf("Lookup errno=%v", errno)
+	}
+	if entry.Attr.Uid != wantUID || entry.Attr.Gid != wantGID {
+		t.Fatalf("lookup owner=%d:%d, want %d:%d", entry.Attr.Uid, entry.Attr.Gid, wantUID, wantGID)
+	}
+
+	_, dirInode := attachDir(t, ctx, root.EmbeddedInode(), "d", "/d")
+	dn := &dirNode{fs: ctx, path: "/d"}
+	_ = dirInode
+	var dirAttr fuse.AttrOut
+	if errno := dn.Getattr(context.Background(), nil, &dirAttr); errno != 0 {
+		t.Fatalf("dir.Getattr errno=%v", errno)
+	}
+	if dirAttr.Attr.Uid != wantUID || dirAttr.Attr.Gid != wantGID {
+		t.Fatalf("dir owner=%d:%d, want %d:%d", dirAttr.Attr.Uid, dirAttr.Attr.Gid, wantUID, wantGID)
 	}
 }
 

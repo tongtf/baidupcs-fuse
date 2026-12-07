@@ -36,17 +36,61 @@ func TestStagingManager_OpenWriteClose(t *testing.T) {
 	}
 }
 
+// 目的：顺序 close→open 可能在内核 FLUSH/RELEASE 到达前发生；StagingManager
+// 必须允许同路径新 session（独立 tmp 文件），并发写由 FUSE 层拦截。
 func TestStagingManager_DuplicateSession(t *testing.T) {
 	dir := t.TempDir()
 	mgr := NewStagingManager(dir, true)
 
-	s1, _ := mgr.Open("/test.txt")
+	s1, err := mgr.Open("/test.txt")
+	if err != nil {
+		t.Fatalf("first open: %v", err)
+	}
 	defer s1.Close()
 
-	_, err := mgr.Open("/test.txt")
-	if err != mount.ErrStagingBusy {
-		t.Errorf("err = %v, want ErrStagingBusy", err)
+	s2, err := mgr.Open("/test.txt")
+	if err != nil {
+		t.Fatalf("second open: %v", err)
 	}
+	defer s2.Close()
+	if s1.tmpPath == s2.tmpPath {
+		t.Fatal("sessions share the same staging file")
+	}
+	if !mgr.HasSession("/test.txt") {
+		t.Fatal("expected newest session in map")
+	}
+}
+
+// 目的：旧 writer 的延迟清理不能删除同路径新 writer 的 staging 文件。
+func TestStagingManager_RemoveSessionIdentity(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewStagingManager(dir, true)
+	s1, err := mgr.Open("/test.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := mgr.Open("/test.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.Write(0, []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.Write(0, []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr.RemoveSession(s1)
+	if _, err := os.Stat(s1.tmpPath); !os.IsNotExist(err) {
+		t.Fatalf("old session file still exists: %v", err)
+	}
+	if _, err := os.Stat(s2.tmpPath); err != nil {
+		t.Fatalf("new session file removed by old writer: %v", err)
+	}
+	if !mgr.HasSession("/test.txt") {
+		t.Fatal("newest session should remain active")
+	}
+	mgr.CloseAndRemove("/test.txt")
 }
 
 func TestStagingManager_WriteAtOffset(t *testing.T) {

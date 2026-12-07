@@ -426,10 +426,13 @@ func TestToError(t *testing.T) {
 		{-7, os.ErrPermission},
 		{-12, os.ErrPermission},
 		{-14, os.ErrPermission},
+		{31045, os.ErrPermission},
 		{-9, os.ErrNotExist},
 		{-10, os.ErrNotExist},
+		{31066, os.ErrNotExist},
 		{-8, os.ErrExist},
 		{-11, os.ErrExist},
+		{31061, os.ErrExist},
 	}
 	for _, tt := range cases {
 		err := toError(&fakeError{code: tt.code, msg: "remote"})
@@ -447,6 +450,16 @@ func TestToError(t *testing.T) {
 	err := toError(&fakeError{code: 42, err: errors.New("network down")})
 	if err == nil || err.Error() != "pcs error 42: network down" {
 		t.Errorf("fallback => %v", err)
+	}
+}
+
+// 目的：Core 模式 Stat 的 31066（文件不存在）必须映射为 os.ErrNotExist，
+// 否则 createFile 会把它当未知错误返回 EIO，新文件永远无法创建。
+func TestCoreStatMissingMapsNotExist(t *testing.T) {
+	c := &coreLibrary{pcs: &fakePCS{metaErr: &fakeError{code: 31066, msg: "文件或目录不存在"}}}
+	_, err := c.Stat(context.Background(), "/apps/new.txt")
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Stat(31066) => %v, want ErrNotExist", err)
 	}
 }
 

@@ -78,6 +78,74 @@ func TestOpen_CreateWriterFailureRollsBack(t *testing.T) {
 	_ = node.Release(context.Background(), h)
 }
 
+// TestSetattr_NoHandleAppliesToActiveWriter: 内核 open(O_TRUNC) 可能先 Open 再发
+// 无 handle 的 Setattr(size=0)，截断必须作用到活跃 writer，不能另起一次性 writer。
+func TestSetattr_NoHandleAppliesToActiveWriter(t *testing.T) {
+	opts := defaultOpts()
+	opts.EnableWrite = true
+	opts.CacheDir = t.TempDir()
+	cloud := &flakyWriterFS{mockCloudFS: newMockFS(), writer: &lifecycleWriter{}}
+	cloud.files["/f"] = &mount.RemoteEntry{Path: "/f", Size: 4}
+	ctx := newContext(opts, cloud)
+	node := &fileNode{fs: ctx, path: "/f", entry: &mount.RemoteEntry{Path: "/f", Size: 4}}
+
+	h, _, errno := node.Open(context.Background(), syscall.O_WRONLY)
+	if errno != 0 {
+		t.Fatalf("open errno=%v", errno)
+	}
+	wh, ok := h.(*writeFileHandle)
+	if !ok || wh == nil {
+		t.Fatalf("unexpected handle %T", h)
+	}
+	if err := wh.writer.Write(context.Background(), 0, []byte("abcd")); err != nil {
+		t.Fatal(err)
+	}
+	in := &fuse.SetAttrIn{}
+	in.Valid = fuse.FATTR_SIZE
+	in.Size = 0
+	if errno := node.Setattr(context.Background(), nil, in, &fuse.AttrOut{}); errno != 0 {
+		t.Fatalf("Setattr errno=%v", errno)
+	}
+	if got := wh.writer.TargetSize(); got != 0 {
+		t.Fatalf("active writer target=%d, want 0", got)
+	}
+	_ = node.Release(context.Background(), h)
+}
+
+// TestFlush_RemovesWriterAllowsSequentialReopen: close 触发 Flush/commit 时，
+// 紧随其后的 open 必须等待而不是 EBUSY（FIX-13）。
+func TestFlush_RemovesWriterAllowsSequentialReopen(t *testing.T) {
+	opts := defaultOpts()
+	opts.EnableWrite = true
+	opts.CacheDir = t.TempDir()
+	cloud := &flakyWriterFS{mockCloudFS: newMockFS(), writer: &lifecycleWriter{}}
+	cloud.files["/f"] = &mount.RemoteEntry{Path: "/f", Size: 0}
+	ctx := newContext(opts, cloud)
+	node := &fileNode{fs: ctx, path: "/f", entry: &mount.RemoteEntry{Path: "/f", Size: 0}}
+
+	h, _, errno := node.Open(context.Background(), syscall.O_WRONLY)
+	if errno != 0 {
+		t.Fatalf("first open errno=%v", errno)
+	}
+	wh, ok := h.(*writeFileHandle)
+	if !ok || wh == nil {
+		t.Fatalf("unexpected handle %T", h)
+	}
+	if err := wh.writer.Write(context.Background(), 0, []byte("x")); err != nil {
+		t.Fatalf("write err=%v", err)
+	}
+	if errno := node.Flush(context.Background(), h); errno != 0 {
+		t.Fatalf("Flush errno=%v", errno)
+	}
+	// Flush 已把 handle 移出 writers；顺序 reopen 不应再拿到 EBUSY。
+	h2, _, errno := node.Open(context.Background(), syscall.O_WRONLY|syscall.O_TRUNC)
+	if errno != 0 {
+		t.Fatalf("reopen after Flush errno=%v, want 0", errno)
+	}
+	_ = node.Release(context.Background(), h)
+	_ = node.Release(context.Background(), h2)
+}
+
 // TestCreate_WriterFailureReturnsEIO: CreateWriter 失败时不得返回“成功 + nil handle”。
 func TestCreate_WriterFailureReturnsEIO(t *testing.T) {
 	opts := defaultOpts()

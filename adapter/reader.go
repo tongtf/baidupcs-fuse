@@ -240,7 +240,9 @@ func (fs *BaiduCloudFS) resolveDlink(ctx context.Context, path string, fsID, siz
 func (fs *BaiduCloudFS) OpenRead(ctx context.Context, path string) (mount.RemoteReader, error) {
 	var entry *mount.RemoteEntry
 	if fs.statCache != nil {
-		if e, ok := fs.statCache(path); ok {
+		// FSID=0 表示本地新建但尚未 commit 的占位 entry；不能用来 pin 远端版本，
+		// 否则 commit 后第一次覆盖写/读会与远端真实 fsID 冲突（EBUSY/版本冲突）。
+		if e, ok := fs.statCache(path); ok && e != nil && e.FSID != 0 {
 			entry = e
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -584,14 +585,23 @@ func TestLocateDownload(t *testing.T) {
 	}
 }
 
-// 目的：配额成功路径，以及网络/解码/errno 失败时降级默认值。
+// 目的：配额成功路径（新版顶层 total/used 与旧版 quota 嵌套），以及网络/解码/errno 失败时降级默认值。
 func TestQuotaInfo(t *testing.T) {
 	c, _ := testPanClient(t, func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, `{"errno":0,"quota":{"total":100,"used":40}}`)
+		io.WriteString(w, `{"errno":0,"total":21003463819264,"used":16821604933761}`)
 	})
 	total, used, err := c.QuotaInfo(context.Background())
-	if err != nil || total != 100 || used != 40 {
+	if err != nil || total != 21003463819264 || used != 16821604933761 {
 		t.Fatalf("quota=%d/%d err=%v", total, used, err)
+	}
+
+	// 兼容旧版嵌套响应。
+	cNested, _ := testPanClient(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"errno":0,"quota":{"total":100,"used":40}}`)
+	})
+	total, used, err = cNested.QuotaInfo(context.Background())
+	if err != nil || total != 100 || used != 40 {
+		t.Fatalf("nested quota=%d/%d err=%v", total, used, err)
 	}
 
 	const fallback = 5 * 1024 * 1024 * 1024 * 1024
@@ -741,8 +751,16 @@ func TestRemove(t *testing.T) {
 // 目的：重命名表单请求、errno、解码错误及 ctx 取消。
 func TestRename(t *testing.T) {
 	c, _ := testPanClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || !strings.Contains(r.Header.Get("Content-Type"), "form-urlencoded") {
-			t.Errorf("unexpected request %s %s", r.Method, r.Header.Get("Content-Type"))
+		if r.Method != http.MethodPost || !strings.Contains(r.URL.RawQuery, "method=move") {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+		if !strings.Contains(r.Header.Get("Content-Type"), "multipart/form-data") {
+			t.Errorf("unexpected content-type %s", r.Header.Get("Content-Type"))
+		}
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Errorf("parse multipart: %v", err)
+		} else if got := r.FormValue("param"); !strings.Contains(got, `"from":"/a"`) || !strings.Contains(got, `"to":"/b"`) {
+			t.Errorf("param=%q", got)
 		}
 		io.WriteString(w, `{"errno":0}`)
 	})
@@ -774,11 +792,40 @@ func TestRename(t *testing.T) {
 // 目的：秒传带/不带 uploadid、未命中需真实上传、errno/解码/网络错误。
 func TestRapidUpload(t *testing.T) {
 	t.Run("success with uploadID", func(t *testing.T) {
+		var form string
 		c, _ := testPanClient(t, func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			form = string(b)
 			io.WriteString(w, `{"errno":0,"return_type":2}`)
 		})
-		if err := c.RapidUpload(context.Background(), "/a", 10, "cm", "sm", "", "overwrite", "uid", []string{"b1"}); err != nil {
+		if err := c.RapidUpload(context.Background(), "/dir/a", 10, "cm", "sm", "", "overwrite", "uid", []string{"b1"}); err != nil {
 			t.Fatal(err)
+		}
+		vals, err := url.ParseQuery(form)
+		if err != nil {
+			t.Fatalf("form=%q err=%v", form, err)
+		}
+		if got := vals.Get("rtype"); got != "3" {
+			t.Fatalf("rtype=%q, want 3 (overwrite)", got)
+		}
+		if got := vals.Get("target_path"); got != "/dir/" {
+			t.Fatalf("target_path=%q, want /dir/", got)
+		}
+	})
+
+	t.Run("skip policy maps to rtype 2", func(t *testing.T) {
+		var form string
+		c, _ := testPanClient(t, func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			form = string(b)
+			io.WriteString(w, `{"errno":0,"return_type":2}`)
+		})
+		if err := c.RapidUpload(context.Background(), "/a", 10, "cm", "sm", "", "skip", "", nil); err != nil {
+			t.Fatal(err)
+		}
+		vals, _ := url.ParseQuery(form)
+		if got := vals.Get("rtype"); got != "2" {
+			t.Fatalf("rtype=%q, want 2 (skip)", got)
 		}
 	})
 
@@ -1033,7 +1080,7 @@ func TestSingleCookieAfterRefresh(t *testing.T) {
 // 目的：根目录与嵌套路径的 target_path 构造，以及 errno/解码/网络错误。
 func TestCreateSuperFile(t *testing.T) {
 	t.Run("success root and nested", func(t *testing.T) {
-		for _, path := range []string{"/a", "/dir/a"} {
+		for path, wantTarget := range map[string]string{"/a": "/", "/dir/a": "/dir"} {
 			var form string
 			c, _ := testPanClient(t, func(w http.ResponseWriter, r *http.Request) {
 				b, _ := io.ReadAll(r.Body)
@@ -1042,6 +1089,16 @@ func TestCreateSuperFile(t *testing.T) {
 			})
 			if err := c.CreateSuperFile(context.Background(), "uid", path, 10, map[int]string{0: "m0", 1: "m1"}); err != nil {
 				t.Fatal(err)
+			}
+			vals, err := url.ParseQuery(form)
+			if err != nil {
+				t.Fatalf("form=%q err=%v", form, err)
+			}
+			if got := vals.Get("rtype"); got != "3" {
+				t.Fatalf("path=%s rtype=%q, want 3 (overwrite)", path, got)
+			}
+			if got := vals.Get("target_path"); got != wantTarget {
+				t.Fatalf("path=%s target_path=%q, want %q", path, got, wantTarget)
 			}
 			if !strings.Contains(form, "block_list") {
 				t.Fatalf("form=%q", form)
@@ -1080,8 +1137,11 @@ func TestUploadParameterEncoding(t *testing.T) {
 		t.Fatalf("blocks=%q", got)
 	}
 
+	// 与 BaiduPCS-Go 对齐：只有 skip=2，其余都走覆盖（3）。
+	// 旧映射把 overwrite 写成 2（create 接口的 skip 语义），会导致 0 字节原名 +
+	// 内容落到 “(1)” 副本的 P0 数据错误。
 	cases := map[string]string{
-		"overwrite": "2", "rsync": "2", "skip": "1", "rename": "3", "unknown": "2", "": "2",
+		"overwrite": "3", "rsync": "3", "skip": "2", "rename": "3", "unknown": "3", "": "3",
 	}
 	for policy, want := range cases {
 		if got := policyToRtype(policy); got != want {

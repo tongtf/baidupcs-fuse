@@ -500,6 +500,9 @@ func (c *panClient) QuotaInfo(ctx context.Context) (total, used int64, err error
 
 	var result struct {
 		Errno int `json:"errno"`
+		// 新版 /api/quota 把 total/used 放在顶层；旧版/兼容响应可能嵌套在 quota 下。
+		Total int64 `json:"total"`
+		Used  int64 `json:"used"`
 		Quota struct {
 			Total int64 `json:"total"`
 			Used  int64 `json:"used"`
@@ -511,6 +514,9 @@ func (c *panClient) QuotaInfo(ctx context.Context) (total, used int64, err error
 	if result.Errno != 0 {
 		// 权限不足等非致命错误，返回默认值
 		return 5 * 1024 * 1024 * 1024 * 1024, 0, nil
+	}
+	if result.Total > 0 || result.Used > 0 {
+		return result.Total, result.Used, nil
 	}
 	return result.Quota.Total, result.Quota.Used, nil
 }
@@ -620,21 +626,48 @@ func (c *panClient) Remove(ctx context.Context, paths ...string) error {
 }
 
 func (c *panClient) Rename(ctx context.Context, from, to string) error {
-	// Pan API: /api/filemanager?op=rename
-	apiURL := c.panBaseURL() + "/api/filemanager?op=rename"
-	fileListBytes, _ := json.Marshal([][2]string{{from, to}})
-	body := "filelist=" + url.QueryEscape(string(fileListBytes))
-	resp, err := c.post(ctx, apiURL, body)
+	// PCS API: /rest/2.0/pcs/file?method=move（BaiduPCS-Go 同款）。
+	// Pan API /api/filemanager?op=rename 对文件路径返回 errno=2，不能使用。
+	type moveItem struct {
+		From string `json:"from"`
+		To   string `json:"to"`
+	}
+	param, _ := json.Marshal(struct {
+		List []moveItem `json:"list"`
+	}{List: []moveItem{{From: from, To: to}}})
+
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	_ = writer.WriteField("param", string(param))
+	_ = writer.Close()
+
+	apiURL := c.pcsBaseURL() + "/rest/2.0/pcs/file?app_id=266719&method=move"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	req.Header.Set("User-Agent", c.ua)
+	cookieVal := "BDUSS=" + c.bduss
+	if st := c.getStoken(); st != "" {
+		cookieVal += "; STOKEN=" + st
+	}
+	req.Header.Set("Cookie", cookieVal)
+
+	resp, err := c.client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-
+	respBody, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("rename HTTP %d: %s", resp.StatusCode, string(respBody[:minInt(len(respBody), 200)]))
+	}
 	var result struct {
 		Errno int `json:"errno"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return fmt.Errorf("decode rename response: %w", err)
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return fmt.Errorf("decode rename response: %w, body: %s", err, string(respBody[:minInt(len(respBody), 200)]))
 	}
 	if result.Errno != 0 {
 		return &mount.BaiduError{Errno: result.Errno, Method: "rename"}
@@ -650,17 +683,26 @@ func (c *panClient) Rename(ctx context.Context, from, to string) error {
 func (c *panClient) RapidUpload(ctx context.Context, remotePath string, size int64, contentMD5, sliceMD5, dataContent, policy, uploadID string, blockListMD5 []string) error {
 	blockListJSON := mergeBlockList(blockListMD5...)
 	rtype := policyToRtype(policy)
+	// 与 BaiduPCS-Go 对齐：precreate 必须携带 target_path/local_mtime 等字段，
+	// 否则服务端可能把同名文件当成新文件自动改名（生成 “(1)” 副本）。
+	targetDir := parentPath(remotePath)
+	if targetDir != "/" {
+		targetDir += "/"
+	}
+	now := time.Now().Unix()
 
 	post := fmt.Sprintf(
-		"path=%s&size=%d&isdir=0&autoinit=1&rtype=%s&uploadid=%s&content-md5=%s&slice-md5=%s&block_list=%s&mode=1",
+		"path=%s&size=%d&isdir=0&autoinit=1&rtype=%s&uploadid=%s&content-md5=%s&slice-md5=%s&block_list=%s&mode=1&target_path=%s&checkexist=0&local_mtime=%d&local_ctime=%d&data_time=%d&data_length=%d",
 		url.QueryEscape(remotePath), size, rtype, url.QueryEscape(uploadID),
 		contentMD5, sliceMD5, url.QueryEscape(blockListJSON),
+		url.QueryEscape(targetDir), now, now, now, size,
 	)
 	if uploadID == "" {
 		post = fmt.Sprintf(
-			"path=%s&size=%d&isdir=0&autoinit=1&rtype=%s&content-md5=%s&slice-md5=%s&block_list=%s&mode=1",
+			"path=%s&size=%d&isdir=0&autoinit=1&rtype=%s&content-md5=%s&slice-md5=%s&block_list=%s&mode=1&target_path=%s&checkexist=0&local_mtime=%d&local_ctime=%d&data_time=%d&data_length=%d",
 			url.QueryEscape(remotePath), size, rtype,
 			contentMD5, sliceMD5, url.QueryEscape(blockListJSON),
+			url.QueryEscape(targetDir), now, now, now, size,
 		)
 	}
 
@@ -804,13 +846,12 @@ func (c *panClient) CreateSuperFile(ctx context.Context, uploadID, remotePath st
 	blockList := sortBlockList(checksumMap)
 	blockListJSON := mergeBlockList(blockList...)
 
+	// 与 BaiduPCS-Go 一致：create 用 rtype=3（overwrite），target_path 不带尾斜杠。
+	// rtype=2 在 create 接口表示 skip，会把新内容写成 “(1)” 副本并留下 0 字节原名文件。
 	targetDir := parentPath(remotePath)
-	if targetDir != "/" {
-		targetDir += "/"
-	}
 
 	post := fmt.Sprintf(
-		"uploadid=%s&path=%s&size=%d&isdir=0&rtype=2&block_list=%s&target_path=%s",
+		"uploadid=%s&path=%s&size=%d&isdir=0&rtype=3&block_list=%s&target_path=%s",
 		url.QueryEscape(uploadID), url.QueryEscape(remotePath), size,
 		url.QueryEscape(blockListJSON), url.QueryEscape(targetDir),
 	)
@@ -856,19 +897,14 @@ func mergeBlockList(blocks ...string) string {
 	return result
 }
 
-// policyToRtype 将 policy 字符串转为 rtype 参数
-// overwrite=2, skip=1, rename=3
+// policyToRtype 将 policy 字符串转为 rtype 参数（与 BaiduPCS-Go policyTortype 对齐）：
+// skip=2，其余（overwrite/rsync/rename/未知）一律=3（覆盖）。
+// 注意：只有 precreate 接口的 rtype=2 表示“正常预创建”，不能套用到 create。
 func policyToRtype(policy string) string {
-	switch policy {
-	case "overwrite", "rsync":
-		return "2"
-	case "skip":
-		return "1"
-	case "rename":
-		return "3"
-	default:
+	if policy == "skip" {
 		return "2"
 	}
+	return "3"
 }
 
 // sortBlockList 按 seq 排序 blockList

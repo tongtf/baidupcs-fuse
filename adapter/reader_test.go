@@ -70,6 +70,27 @@ func TestFetchRangeInjection(t *testing.T) {
 	}
 }
 
+// 目的：本地新建 entry 的 FSID=0 不能用于 pin 版本；OpenRead 必须绕过该缓存直接 Stat 远端。
+func TestOpenRead_IgnoresUncommittedFSIDZeroCache(t *testing.T) {
+	entry := &mount.RemoteEntry{FSID: 7, Size: 10, MtimeSec: 5}
+	client := &MockPCSClient{
+		statResult: entry,
+		dlink:      "http://d", dlinkFsID: 7, dlinkSize: 10, dlinkMtime: 5,
+	}
+	fs := newBaseFS(client)
+	fs.SetStatCache(func(string) (*mount.RemoteEntry, bool) {
+		return &mount.RemoteEntry{FSID: 0, Size: 10, MtimeSec: 5}, true
+	})
+	r, err := fs.OpenRead(context.Background(), "/a")
+	if err != nil {
+		t.Fatalf("OpenRead err=%v", err)
+	}
+	defer r.Close()
+	if r.FSID() != 7 {
+		t.Fatalf("reader FSID=%d, want remote 7", r.FSID())
+	}
+}
+
 // 目的：OpenRead 的 stat 缓存、初始/校验错误、nil 条目、版本冲突失效、取链错误与统计启动。
 func TestOpenRead_Branches(t *testing.T) {
 	t.Run("stat cache hit and background refresh", func(t *testing.T) {

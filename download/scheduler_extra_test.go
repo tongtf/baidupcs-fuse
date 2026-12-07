@@ -179,3 +179,51 @@ func TestScheduler_PerFileCapAndMaxSems(t *testing.T) {
 		t.Fatalf("maxFileSems changed by invalid value: %d", s.maxFileSems)
 	}
 }
+
+// 目的：Core PCS locatedownload 返回 CDN 直链（200/206，无 Location）时必须直接读数据，
+// 不能继续要求 PCS 302 Location。
+func TestFetchRange_DirectDLink(t *testing.T) {
+	body := []byte("direct-body")
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		off, end, ok := requestedRange(r)
+		if !ok || off != 2 || end != 5 {
+			t.Errorf("range=%q", r.Header.Get("Range"))
+		}
+		w.Header().Set("Content-Range", "bytes 2-5/11")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(body[2:6])
+	}))
+	defer srv.Close()
+
+	s := NewScheduler(1, 5*time.Second, 5*time.Second)
+	data, err := s.FetchRange(context.Background(), 1, srv.URL, 2, 4)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if string(data) != "rect" {
+		t.Fatalf("data=%q, want rect", data)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("requests=%d, want 1 (must not do PCS second step)", got)
+	}
+}
+
+// 目的：直链返回 200 整包时仍按请求区间精确 copy。
+func TestFetchRange_DirectDLinkHTTP200(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("abcdef"))
+	}))
+	defer srv.Close()
+
+	s := NewScheduler(1, 5*time.Second, 5*time.Second)
+	data, err := s.FetchRange(context.Background(), 1, srv.URL, 2, 3)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if string(data) != "cde" {
+		t.Fatalf("data=%q, want cde", data)
+	}
+}

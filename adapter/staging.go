@@ -39,7 +39,9 @@ func NewStagingManager(cacheDir string, enableWrite bool) *StagingManager {
 }
 
 // Open 为 path 创建写 session。
-// 同路径已有活跃 session → 返回 ErrStagingBusy（v1 不支持并发写同一文件）。
+// 每个句柄都有独立的唯一 staging 文件；同路径并发写由 FUSE 层的 inode writer
+// 计数拦截。这里不能再按 path 拒绝第二次 Open：close(2) 返回与内核发送
+// FLUSH/RELEASE 之间存在窗口，顺序 close→open 会被误判成并发写（EBUSY）。
 // CacheDir 返回 staging 文件根目录（供失败上传记录等外部使用）。
 func (m *StagingManager) CacheDir() string { return m.cacheDir }
 
@@ -49,9 +51,6 @@ func (m *StagingManager) Open(path string) (*writeSession, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.sessions[path]; ok {
-		return nil, mount.ErrStagingBusy
-	}
 
 	// 创建 staging 目录（用户文件明文副本，仅当前用户可访问）
 	_ = os.MkdirAll(filepath.Join(m.cacheDir, "uploads"), 0700)
@@ -157,6 +156,34 @@ func (m *StagingManager) CloseAndRemove(path string) {
 	if ok {
 		s.Remove()
 	}
+}
+
+// Detach 仅把 session 从活跃表移除，不关闭/删除 staging 文件。
+// 用于 close 触发 Flush 成功提交后：允许顺序 reopen 创建新 session，同时旧
+// writer 的 Close 仍能安全清理自己的文件。
+func (m *StagingManager) Detach(s *writeSession) {
+	if s == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.sessions[s.path] == s {
+		delete(m.sessions, s.path)
+	}
+	m.mu.Unlock()
+}
+
+// RemoveSession 关闭并删除指定 session；只有它仍是当前活跃 session 时才从表中移除，
+// 避免旧 writer 的延迟 Close 误删同路径新 writer 的 staging。
+func (m *StagingManager) RemoveSession(s *writeSession) {
+	if s == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.sessions[s.path] == s {
+		delete(m.sessions, s.path)
+	}
+	m.mu.Unlock()
+	_ = s.Remove()
 }
 
 // ClearSession 只清 session map，不删 staging 文件（上传失败保留场景）。
