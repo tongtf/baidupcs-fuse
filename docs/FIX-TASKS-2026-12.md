@@ -175,7 +175,7 @@
 
 | ID | 对应 | 验证内容 | 环境 | 产出 |
 |---|---|---|---|---|
-| V-01 | B-09、FIX-04 | SIGTERM/服务重启后挂载点消失，无残留 | Linux + macFUSE | 命令记录 + `mount` 输出 |
+| V-01 | B-09、FIX-04 | SIGTERM/服务重启后挂载点消失，无残留 | Linux + fuse3 | 命令记录 + `mount` 输出 |
 | V-02 | B-10、FIX-31 | Core PCS 小文件/大文件分片上传 | 真实百度账号 | 上传结果 + 远端 stat |
 | V-03 | B-18、FIX-46 | `df /mnt/subdir` 与根一致 | 真实挂载 | `df` 输出 |
 | V-04 | B-24、FIX-36 | 64GB/128GB 分片数 ≤1024 | 真实账号 | precreate/merge 日志 |
@@ -248,6 +248,7 @@
 **状态说明**：
 
 - 53 个任务全部离开 `TODO`：44 个 `DONE`，9 个 `DONE*`。
+- Linux 实机验证接手说明见 [`docs/LINUX-TEST-HANDOFF-2026-12-07.md`](LINUX-TEST-HANDOFF-2026-12-07.md)。
 - `DONE*` 任务（FIX-04/31/36/46/48/55/60/62/63）代码与本地测试完成，但仍有真实账号、macFUSE、CDN 或 GitHub Actions 的环境验证项；对应 V-01~V-08 仍为 `BLOCKED`。
 - 剩余已知设计取舍（不阻塞发布，但发布说明需写明）：
   - FIX-55 中 `QuotaInfo` 失败仍返回 5TiB 默认值（避免 `df` 直接失败），未改为错误；`classifyErr` 仍保持透传（当前所有调用方已自行映射 errno）；
